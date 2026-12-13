@@ -119,8 +119,20 @@ def cmd_doctor(args) -> int:
                 if approved:
                     print(f"ok: trading account {address} has this signer approved as an API wallet")
                 else:
-                    print(f"FAIL: {derived} is not an approved API wallet for {address}; "
-                          f"approve it in the Hyperliquid app (More -> API) or use the owner key")
+                    # Named API wallets appear in extraAgents; the app's default
+                    # agent does not. A signed leverage call proves acceptance.
+                    try:
+                        from hyperliquid.exchange import Exchange
+                        probe = Exchange(Account.from_key(key), base_url=cfg.base_url,
+                                         account_address=address).update_leverage(
+                            int(cfg.max_leverage), cfg.coin, is_cross=not cfg.use_isolated_margin)
+                        if probe.get("status") == "ok":
+                            print(f"ok: signing accepted for {address} (default agent)")
+                        else:
+                            raise RuntimeError(probe.get("response"))
+                    except Exception as error:
+                        print(f"FAIL: {derived} is not accepted for {address}: {error}; "
+                              f"approve it in the Hyperliquid app (More -> API) or use the owner key")
                     failed = True
             address = address or derived
     else:
