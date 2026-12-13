@@ -188,3 +188,57 @@ def test_live_opposite_signal_closes(tmp_path, monkeypatch):
     engine.state.last_candle_ts = info.last_ts - INTERVAL_MS["15m"]
     assert engine.step(now) == "exit:signal"
     assert engine.state.position is None
+
+
+def test_funding_charged_once_per_candle(tmp_path):
+    now = 1_800_000_000_000
+    engine, broker, info = build(tmp_path, now)
+    broker.open(Side.LONG, 10, info.last_ts, 100.0)
+    engine.state.position.stop = 1.0  # far away, no exit
+    engine.state.last_candle_ts = info.last_ts - INTERVAL_MS["15m"]
+    info.funding = lambda coin: 0.0001
+    engine.step(now)
+    after_first = engine.state.equity
+    engine.step(now)
+    assert engine.state.equity == after_first
+
+
+def test_restart_replays_missed_stop(tmp_path):
+    now = 1_800_000_000_000
+    engine, broker, info = build(tmp_path, now)
+    broker.open(Side.LONG, 10, info.last_ts, 100.0)
+    engine.state.position.stop = 99.5
+    engine.state.last_candle_ts = info.last_ts - 2 * INTERVAL_MS["15m"]
+    missed = info.last_ts - INTERVAL_MS["15m"]
+    info.candles = lambda coin, interval, start, end: [
+        Candle(info.last_ts - 2 * INTERVAL_MS["15m"], 100, 100, 100, 100),
+        Candle(missed, 100, 101, 98, 99),
+        Candle(info.last_ts, 99, 100, 99, 99.5),
+    ]
+    assert engine.step(now).startswith("exit:stop")
+    assert engine.state.position is None
+    assert engine.state.fills[-1].ts == missed
+
+
+def test_equity_exhaustion_halts(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, _ = build(tmp_path, now)
+    engine.state.equity = 0
+    engine.state.day_start_equity = 10_000
+    assert engine.step(now) == "flat"
+    assert engine.state.halted_reason == "equity-exhausted"
+
+
+def test_funding_applied_on_a_new_candle(tmp_path):
+    now = 1_800_000_000_000
+    engine, broker, info = build(tmp_path, now)
+    broker.open(Side.LONG, 10, info.last_ts, 100.0)
+    engine.state.position.stop = 1.0
+    engine.state.last_candle_ts = info.last_ts
+    info.funding = lambda coin: 0.0001
+    before = engine.state.equity
+    new_ts = info.last_ts + INTERVAL_MS["15m"]
+    info.candles = lambda *a: [Candle(info.last_ts, 100, 100, 100, 100),
+                               Candle(new_ts, 100, 100, 100, 100)]
+    engine.step(new_ts + INTERVAL_MS["15m"])
+    assert engine.state.equity < before

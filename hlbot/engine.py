@@ -140,10 +140,14 @@ class Engine:
             equity = self.state.equity
         pnl = equity - prior_equity
         self.state.equity = equity
-        if pos.take_profit:
-            reason = ExitReason.TAKE_PROFIT.value
+        if pos.side is Side.LONG:
+            reason = (ExitReason.STOP.value if mark <= pos.stop
+                      else ExitReason.TAKE_PROFIT.value if pos.take_profit and mark >= pos.take_profit
+                      else "exchange")
         else:
-            reason = "exchange"
+            reason = (ExitReason.STOP.value if mark >= pos.stop
+                      else ExitReason.TAKE_PROFIT.value if pos.take_profit and mark <= pos.take_profit
+                      else "exchange")
         self.state.fills.append(Fill(now_ms, pos.side, pos.size, mark, 0.0, reason, pnl))
         self.state.position = None
         self.broker.stop_oid = self.broker.tp_oid = None
@@ -170,25 +174,36 @@ class Engine:
                 self.write_status(blocked, mark)
                 return "exchange-close"
 
+        if self.state.equity <= 0 and not self.state.halted_reason:
+            self.state.halted_reason = "equity-exhausted"
+
         interval_ms = INTERVAL_MS[self.cfg.interval]
         candles = self._closed(now_ms)
         if not candles:
             self.write_status(blocked, mark, "no candles")
             return "no-candles"
         latest = candles[-1]
-        is_new = latest.ts > self.state.last_candle_ts
+        previous_last = self.state.last_candle_ts
+        is_new = latest.ts > previous_last
+        # On a restart, replay every candle the bot did not see so a stop that
+        # fired while it was down is not lost. Funding is charged once per bar.
+        unseen = [c for c in candles if c.ts > previous_last]
         if is_new:
             self.state.last_candle_ts = latest.ts
 
         if self.state.position:
-            funding = self.info.funding(self.cfg.coin) if isinstance(self.broker, PaperBroker) else None
-            fill = self.broker.check_candle(latest, funding)
-            if fill:
-                # The paper book has already applied and cleared the position.
-                self._after_close(fill.pnl, latest.ts)
-                self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
-                return f"exit:{fill.reason}"
-            if is_new:
+            funding_rate = (self.info.funding(self.cfg.coin)
+                            if isinstance(self.broker, PaperBroker) and unseen else None)
+            for candle in (unseen or [latest]):
+                fresh = candle.ts > previous_last
+                funding = funding_rate if fresh else None
+                fill = self.broker.check_candle(candle, funding)
+                if fill:
+                    # The paper book has already applied and cleared the position.
+                    self._after_close(fill.pnl, candle.ts)
+                    self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
+                    return f"exit:{fill.reason}"
+            if is_new and self.state.position:
                 # Live stops are exchange-side, so an opposite cross is the one
                 # exit this loop must perform itself.
                 signal = self.strategy.evaluate(candles)
@@ -214,7 +229,14 @@ class Engine:
                                        fill.price + distance * self.cfg.take_profit_r if signal.side is Side.LONG
                                        else fill.price - distance * self.cfg.take_profit_r)
                     if isinstance(self.broker, LiveBroker):
-                        self.broker.place_triggers(pos)
+                        try:
+                            self.broker.place_triggers(pos)
+                        except Exception:
+                            # An unprotected live position is worse than a
+                            # flattened one; close before surfacing the failure.
+                            closed = self.broker.close(latest.ts, fill.price, ExitReason.GUARD.value)
+                            self._after_close(closed.pnl, latest.ts)
+                            raise
                     self.log(f"opened {signal.side.value} {fill.size} @ {fill.price:.2f} "
                              f"stop={pos.stop:.2f} tp={pos.take_profit}")
                     self.store.save(self.state)
@@ -243,6 +265,7 @@ class Engine:
         while not self.stopping:
             try:
                 outcome = self.step()
+                self.store.save(self.state)
                 if outcome not in {"hold", "flat"}:
                     self.log(outcome)
             except (ApiError, BrokerError) as error:
@@ -256,6 +279,9 @@ class Engine:
         self.stopping = True
         if self.cfg.close_on_exit and self.state.position:
             now_ms = int(time.time() * 1000)
-            fill = self.broker.close(now_ms, self._mark(), ExitReason.SHUTDOWN.value)
-            self._after_close(fill.pnl, now_ms)
-            self.log(f"closed on shutdown at {fill.price:.2f}")
+            try:
+                fill = self.broker.close(now_ms, self._mark(), ExitReason.SHUTDOWN.value)
+                self._after_close(fill.pnl, now_ms)
+                self.log(f"closed on shutdown at {fill.price:.2f}")
+            except Exception as error:
+                self.log(f"shutdown close failed, position keeps its stop: {error}")

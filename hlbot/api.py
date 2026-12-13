@@ -130,6 +130,3 @@ class InfoClient:
 
     def open_orders(self, address: str) -> list[dict[str, Any]]:
         return self._post({"type": "openOrders", "user": address})
-
-    def usd_class_transfer(self, amount: float, to_perp: bool) -> Any:
-        return self._post({"type": "usdClassTransfer", "amount": str(amount), "toPerp": to_perp})

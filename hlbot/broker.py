@@ -184,23 +184,41 @@ class LiveBroker:
                 except Exception:
                     pass
         pos = self.state.position
-        res = self.exchange.market_close(self.cfg.coin, pos.size)
+        try:
+            res = self.exchange.market_close(self.cfg.coin, pos.size)
+        except Exception:
+            # Triggers were cancelled first; put protection back before raising.
+            try:
+                self.place_triggers(pos)
+            except Exception:
+                pass
+            raise
         statuses = self._statuses(res)
         filled = next((s["filled"] for s in statuses if "filled" in s), None)
         if not filled:
+            try:
+                self.place_triggers(pos)
+            except Exception:
+                pass
             raise BrokerError(f"close not filled: {statuses}")
         px = float(filled["avgPx"])
         got = float(filled["totalSz"])
         fee = px * got * self.cfg.taker_fee_bps / 10_000
-        pnl = (px - pos.entry) * pos.size * pos.side.sign
+        pnl = (px - pos.entry) * got * pos.side.sign
         if self.state:
             self.state.equity += pnl - fee
             self.state.realized_pnl += pnl - fee
             self.state.fees_paid += fee
-            self.state.trades += 1
             self.state.fills.append(Fill(ts, pos.side, got, px, fee, reason, pnl - fee))
-            self.state.position = None
-        self.stop_oid = self.tp_oid = None
+            remaining = round_size(pos.size - got, self.sz_decimals)
+            if remaining > 0:
+                pos.size = remaining
+                self.stop_oid = self.tp_oid = None
+                self.place_triggers(pos)
+            else:
+                self.state.trades += 1
+                self.state.position = None
+                self.stop_oid = self.tp_oid = None
         return Fill(ts, pos.side, got, px, fee, reason, pnl - fee)
 
     def check_candle(self, candle: Candle, funding_hour: float | None = None) -> Fill | None:

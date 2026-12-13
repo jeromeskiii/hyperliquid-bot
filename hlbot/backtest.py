@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 
 from .broker import PaperBroker
 from .config import Config
-from .models import AccountState, Candle, ExitReason, Side
+from .models import AccountState, Candle, ExitReason, Side, Signal
 from .risk import Guard, size_position
 from .strategy import EmaAtrStrategy
 
@@ -66,61 +66,74 @@ class Backtester:
         broker = PaperBroker(self.cfg, self.sz_decimals, state)
         equity_curve = [state.equity]
         r_multiples: list[float] = []
+        max_streak = 0
         start = candles[0].close
+        pending: Signal | None = None
 
-        for i in range(self.strategy.warmup() - 1, len(candles) - 1):
-            nxt = candles[i + 1]
-            self.guard.roll_day(state, nxt.ts)
-            blocked = self.guard.blocked(state, nxt.ts)
+        # A signal on the close of bar j is executed at the open of bar j+1.
+        # Intrabar stops are checked after that execution, so nothing reads a
+        # price it could not have had.
+        for j in range(self.strategy.warmup(), len(candles) - 1):
+            candle = candles[j]
+            self.guard.roll_day(state, candle.ts)
+            blocked = self.guard.blocked(state, candle.ts)
 
-            if state.position:
+            if pending is not None:
+                side = pending.side
+                assert side is not None
+                if state.position is not None and side is not state.position.side:
+                    stop_distance = abs(state.position.entry - state.position.stop)
+                    fill = broker.close(candle.ts, candle.open, ExitReason.SIGNAL.value)
+                    r_multiples.append(_r_multiple(fill, stop_distance))
+                    self.guard.record_close(state, fill.pnl, candle.ts)
+                elif state.position is None and not blocked and state.equity > 0:
+                    sizing = size_position(self.cfg, state.equity, side, candle.open,
+                                           pending.atr, self.sz_decimals)
+                    if sizing:
+                        fill = broker.open(side, sizing.size, candle.ts, candle.open)
+                        assert state.position is not None
+                        distance = pending.atr * self.cfg.stop_atr
+                        state.position.stop = fill.price - distance if side is Side.LONG else fill.price + distance
+                        if self.cfg.take_profit_r > 0:
+                            state.position.take_profit = (
+                                fill.price + distance * self.cfg.take_profit_r if side is Side.LONG
+                                else fill.price - distance * self.cfg.take_profit_r)
+                pending = None
+
+            if state.position is not None:
                 stop_distance = abs(state.position.entry - state.position.stop)
-                fill = broker.check_candle(nxt, self.funding)
+                fill = broker.check_candle(candle, self.funding)
                 if fill:
                     r_multiples.append(_r_multiple(fill, stop_distance))
-                    self.guard.record_close(state, fill.pnl, nxt.ts)
+                    self.guard.record_close(state, fill.pnl, candle.ts)
+                    max_streak = max(max_streak, state.consecutive_losses)
                     if state.halted_reason is None and state.equity <= 0:
                         state.halted_reason = "equity-exhausted"
-                else:
-                    signal = self.strategy.evaluate(candles[: i + 2])
-                    if signal.side is not None and signal.side is not state.position.side:
-                        entry = state.position.entry
-                        stop_distance = abs(entry - state.position.stop)
-                        fill = broker.close(nxt.ts, nxt.open, ExitReason.SIGNAL.value)
-                        r_multiples.append(_r_multiple(fill, stop_distance))
-                        self.guard.record_close(state, fill.pnl, nxt.ts)
-            elif not blocked and state.equity > 0:
-                signal = self.strategy.evaluate(candles[: i + 1])
-                if signal.side is not None:
-                    sizing = size_position(self.cfg, state.equity, signal.side, nxt.open,
-                                           signal.atr, self.sz_decimals)
-                    if sizing:
-                        fill = broker.open(signal.side, sizing.size, nxt.ts, nxt.open)
-                        assert state.position is not None
-                        distance = signal.atr * self.cfg.stop_atr
-                        state.position.stop = (fill.price - distance if signal.side is Side.LONG
-                                               else fill.price + distance)
-                        state.position.take_profit = (None if self.cfg.take_profit_r <= 0 else
-                                                      fill.price + distance * self.cfg.take_profit_r
-                                                      if signal.side is Side.LONG else
-                                                      fill.price - distance * self.cfg.take_profit_r)
 
-            mark = nxt.close
-            equity_curve.append(broker.equity(mark))
+            if state.equity <= 0 and state.halted_reason is None:
+                state.halted_reason = "equity-exhausted"
 
-        if state.position:
-            fill = broker.close(candles[-1].ts, candles[-1].close, ExitReason.MANUAL.value)
-            r_multiples.append(0.0)
-            self.guard.record_close(state, fill.pnl, candles[-1].ts)
+            signal = self.strategy.evaluate(candles[: j + 1])
+            pending = signal if signal.side is not None else None
+
+            equity_curve.append(broker.equity(candle.close))
+
+        if state.position is not None:
+            last = candles[-1]
+            stop_distance = abs(state.position.entry - state.position.stop)
+            fill = broker.close(last.ts, last.close, ExitReason.MANUAL.value)
+            r_multiples.append(_r_multiple(fill, stop_distance))
+            self.guard.record_close(state, fill.pnl, last.ts)
+            max_streak = max(max_streak, state.consecutive_losses)
             equity_curve[-1] = state.equity
 
-        return self._metrics(candles, state, equity_curve, r_multiples, start)
+        return self._metrics(candles, state, equity_curve, r_multiples, max_streak, start)
 
     def _minutes(self) -> float:
         return MINUTES[self.cfg.interval]
 
     def _metrics(self, candles, state: AccountState, curve: list[float], r_multiples: list[float],
-                 buy_start: float) -> BacktestResult:
+                 max_streak: int, buy_start: float) -> BacktestResult:
         peak = curve[0]
         max_dd = 0.0
         for value in curve:
@@ -149,7 +162,7 @@ class Backtester:
             profit_factor=(gross_win / gross_loss) if gross_loss else (math.inf if gross_win else 0.0),
             expectancy=(sum(r_multiples) / len(r_multiples)) if r_multiples else 0.0,
             avg_r=(sum(r_multiples) / len(r_multiples)) if r_multiples else 0.0,
-            fees_paid=state.fees_paid, max_consecutive_losses=state.consecutive_losses,
+            fees_paid=state.fees_paid, max_consecutive_losses=max_streak,
             halted=state.halted_reason, equity_curve=curve,
         )
 

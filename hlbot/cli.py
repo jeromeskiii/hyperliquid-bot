@@ -235,7 +235,7 @@ def cmd_run(args) -> int:
         print(f"LIVE {cfg.network} {cfg.coin} {cfg.interval} account={address}")
     else:
         broker = None
-        print(f"PAPER {cfg.network} data {cfg.coin} {cfg.interval} equity={cfg.equity_usd}")
+        print(f"PAPER {cfg.network} data {cfg.coin} {cfg.interval}")
 
     store = StateStore(data_dir / "state.json")
     state = store.load(cfg.equity_usd)

@@ -34,7 +34,7 @@ def test_backtest_runs_and_is_deterministic():
     b = Backtester(cfg(), 3).run(candles)
     assert a.trades == b.trades
     assert a.ending_equity == pytest.approx(b.ending_equity)
-    assert len(a.equity_curve) == a.candles - (bt.strategy.warmup() - 1)
+    assert len(a.equity_curve) == a.candles - bt.strategy.warmup()
     assert a.trades > 0
     assert a.fees_paid > 0
 

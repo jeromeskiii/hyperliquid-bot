@@ -38,3 +38,26 @@ def test_example_config_is_valid():
     cfg = load(root / "config.example.toml")
     assert cfg.mode == "paper"
     assert cfg.network == "mainnet"
+
+
+def test_transfer_calls_sdk(tmp_path, monkeypatch):
+    from eth_account import Account
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["init"]) == 0
+    key = Account.create().key.hex()
+    monkeypatch.setenv("HL_PRIVATE_KEY", key)
+    calls = {}
+
+    class Ex:
+        def __init__(self, wallet, base_url=None, account_address=None):
+            calls["address"] = account_address
+        def usd_class_transfer(self, amount, to_perp):
+            calls["call"] = (amount, to_perp)
+            return {"status": "ok"}
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    assert main(["transfer", "--amount", "5", "--to", "perp"]) == 0
+    assert calls["call"] == (5.0, True)
+    assert calls["address"]
+    assert main(["transfer", "--amount", "0"]) == 1
