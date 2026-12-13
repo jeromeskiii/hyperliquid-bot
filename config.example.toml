@@ -2,6 +2,7 @@
 network = "mainnet"          # mainnet | testnet (testnet is a separate exchange)
 mode = "paper"               # paper | live
 coin = "BTC"
+account_address = ""         # watch/trade this account (empty = the signing key's address)
 
 # Strategy
 interval = "15m"

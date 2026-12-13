@@ -8,6 +8,7 @@ key comes from the environment or a mode-0600 key file.
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -28,6 +29,7 @@ class Config:
     network: str = "mainnet"
     mode: str = "paper"
     coin: str = "BTC"
+    account_address: str = ""
     interval: str = "15m"
     ema_fast: int = 12
     ema_slow: int = 48
@@ -77,6 +79,8 @@ def validate(cfg: Config) -> Config:
     _check(cfg.mode in MODES, f"mode must be one of {sorted(MODES)}")
     _check(bool(cfg.coin.strip()), "coin is required")
     _check(cfg.interval in INTERVALS, f"interval must be one of {sorted(INTERVALS)}")
+    _check(not cfg.account_address or bool(re.fullmatch(r"0x[0-9a-fA-F]{40}", cfg.account_address)),
+           "account_address must be 0x followed by 40 hex characters")
     _check(2 <= cfg.ema_fast < cfg.ema_slow <= 1000, "require 2 <= ema_fast < ema_slow <= 1000")
     _check(cfg.trend_ema >= cfg.ema_slow, "trend_ema must be >= ema_slow")
     _check(cfg.atr_period >= 2, "atr_period must be >= 2")

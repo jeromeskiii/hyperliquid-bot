@@ -64,3 +64,10 @@ def test_missing_key(monkeypatch):
     monkeypatch.delenv("HL_PRIVATE_KEY", raising=False)
     with pytest.raises(ConfigError, match="no private key"):
         load_private_key()
+
+
+def test_account_address_validation(tmp_path):
+    good = "0x714f7FB06D3FC4a3C1f1e624D48B042DfeAD1a95"
+    assert load(write(tmp_path, f"account_address = '{good}'\n")).account_address == good
+    with pytest.raises(ConfigError, match="account_address"):
+        load(write(tmp_path, "account_address = '0x1234'\n"))

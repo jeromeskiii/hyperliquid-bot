@@ -40,6 +40,24 @@ def _data_dir(cfg: Config, override: str | None) -> Path:
     return Path(override).expanduser() if override else ROOT / "data" / cfg.network / cfg.coin
 
 
+def _account(cfg: Config, override: str = "", fallback: str = "") -> str:
+    return override or os.environ.get("HL_ACCOUNT_ADDRESS", "").strip() or cfg.account_address or fallback
+
+
+def _print_account(info: InfoClient, address: str) -> None:
+    state = info.user_state(address)
+    summary = state.get("marginSummary", {})
+    positions = [p["position"] for p in state.get("assetPositions", []) if float(p["position"]["szi"])]
+    spot = info.spot_state(address)
+    usdc = next((b for b in spot.get("balances", []) if b.get("coin") == "USDC"), None)
+    orders = info.open_orders(address)
+    print(f"address {address}")
+    print(f"perp equity={summary.get('accountValue')} withdrawable={summary.get('withdrawable')}")
+    print(f"spot USDC={usdc['total'] if usdc else '0'}")
+    print(f"open positions: {[(p['coin'], p['szi'], p.get('entryPx')) for p in positions] or 'none'}")
+    print(f"open orders: {len(orders)}")
+
+
 def _sz_decimals(info: InfoClient, cfg: Config) -> int:
     assets = info.meta()
     asset = assets.get(cfg.coin)
@@ -80,25 +98,37 @@ def cmd_doctor(args) -> int:
         print(f"FAIL: {error}")
         return 1
     print(f"ok: config {args.config} valid; mode={cfg.mode} interval={cfg.interval}")
+    address = _account(cfg, args.address or "")
     if cfg.mode == "live" or args.live:
         try:
             key = load_private_key(args.key_file)
         except ConfigError as error:
-            print(f"FAIL: {error}")
-            return 1
-        from eth_account import Account
-        address = Account.from_key(key).address
-        print(f"ok: key loaded, address {address} (key not printed)")
-        try:
-            state = info.user_state(address)
-            summary = state.get("marginSummary", {})
-            print(f"account: equity={summary.get('accountValue')} withdrawable={summary.get('withdrawable')}")
-            positions = [p["position"] for p in state.get("assetPositions", []) if float(p["position"]["szi"])]
-            print(f"open positions: {[(p['coin'], p['szi']) for p in positions] or 'none'}")
-        except ApiError as error:
-            print(f"warn: could not read account: {error}")
+            if not address:
+                print(f"FAIL: {error}")
+                return 1
+            print(f"warn: {error}; read-only account check")
+            key = ""
+        if key:
+            from eth_account import Account
+            derived = Account.from_key(key).address
+            print(f"ok: key loaded, signs for {derived} (key not printed)")
+            if address and address.lower() != derived.lower():
+                print(f"ok: trading account {address} differs from signer (API wallet)")
+            address = address or derived
     else:
         print("paper mode: no key needed; pass --live to check credentials too")
+    if address:
+        try:
+            _print_account(info, address)
+            state = info.user_state(address)
+            spot = info.spot_state(address)
+            spot_usdc = sum(float(b["total"]) for b in spot.get("balances", []) if b.get("coin") == "USDC")
+            perp = float(state.get("marginSummary", {}).get("accountValue", 0))
+            if spot_usdc > 0 and perp == 0:
+                print(f"warn: {spot_usdc:.2f} USDC sits on spot and perp equity is 0; "
+                      f"transfer with `hlbot transfer --amount {spot_usdc:.2f} --to perp`")
+        except ApiError as error:
+            print(f"warn: could not read account: {error}")
     return 0
 
 
@@ -139,6 +169,45 @@ def cmd_backtest(args) -> int:
     return 0
 
 
+def cmd_account(args) -> int:
+    cfg = _cfg(args)
+    address = _account(cfg, args.address or "")
+    if not address:
+        print("no address: set account_address in the config, --address, or HL_ACCOUNT_ADDRESS")
+        return 1
+    info = InfoClient(cfg.base_url)
+    try:
+        _print_account(info, address)
+    except ApiError as error:
+        print(f"FAIL: {error}")
+        return 1
+    return 0
+
+
+def cmd_transfer(args) -> int:
+    if args.amount <= 0:
+        print("amount must be > 0")
+        return 1
+    cfg = _cfg(args)
+    try:
+        key = load_private_key(args.key_file)
+    except ConfigError as error:
+        print(f"FAIL: {error}")
+        return 1
+    from eth_account import Account
+    from hyperliquid.exchange import Exchange
+    wallet = Account.from_key(key)
+    address = _account(cfg, args.address or "", wallet.address)
+    exchange = Exchange(wallet, base_url=cfg.base_url, account_address=address)
+    result = exchange.usd_class_transfer(args.amount, args.to == "perp")
+    status = result.get("status")
+    print(f"{'spot -> perp' if args.to == 'perp' else 'perp -> spot'} {args.amount} USDC: {status}")
+    if status != "ok":
+        print(json.dumps(result))
+        return 1
+    return 0
+
+
 def cmd_run(args) -> int:
     cfg = _cfg(args)
     data_dir = _data_dir(cfg, args.data_dir)
@@ -161,7 +230,7 @@ def cmd_run(args) -> int:
             return 1
         from eth_account import Account
         wallet = Account.from_key(key)
-        address = os.environ.get("HL_ACCOUNT_ADDRESS", "").strip() or wallet.address
+        address = _account(cfg, "", wallet.address)
         broker = LiveBroker(cfg, info, wallet, address, sz_decimals)
         print(f"LIVE {cfg.network} {cfg.coin} {cfg.interval} account={address}")
     else:
@@ -240,8 +309,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor", help="check connectivity, config and credentials")
     common(p)
     p.add_argument("--key-file")
+    p.add_argument("--address")
     p.add_argument("--live", action="store_true")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("account", help="show balance, positions and orders for an address")
+    common(p)
+    p.add_argument("--address")
+    p.set_defaults(func=cmd_account)
 
     p = sub.add_parser("backtest", help="run the strategy over historical candles")
     common(p)
@@ -260,6 +335,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--once", action="store_true")
     p.add_argument("--i-understand-live-risk", action="store_true")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("transfer", help="move USDC between spot and perp")
+    common(p)
+    p.add_argument("--amount", type=float, required=True)
+    p.add_argument("--to", choices=["perp", "spot"], default="perp")
+    p.add_argument("--key-file")
+    p.add_argument("--address")
+    p.set_defaults(func=cmd_transfer)
 
     p = sub.add_parser("status", help="show the last bot status")
     common(p)

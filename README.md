@@ -38,7 +38,7 @@ hlbot/broker.py      PaperBroker and signed LiveBroker
 hlbot/engine.py      loop, exits-first, reconciliation, status file
 hlbot/backtest.py    deterministic historical simulation
 hlbot/state.py       atomic JSON state
-hlbot/cli.py         init / doctor / backtest / run / status / halt / resume
+hlbot/cli.py         init / doctor / account / transfer / backtest / run / status / halt / resume
 ```
 
 ## Install
@@ -63,8 +63,23 @@ notional cap, 3% daily loss limit, 3-loss cooldown. Read the comments in
 `config.example.toml`; unknown keys and out-of-range values fail startup.
 
 `HL_PRIVATE_KEY` is read from the environment, or pass `--key-file` pointing at a
-mode-0600 file. The key is never printed. `HL_ACCOUNT_ADDRESS` selects a
-different account (for example an API wallet's owner) while the key still signs.
+mode-0600 file. The key is never printed.
+
+`account_address` (or `HL_ACCOUNT_ADDRESS`, or `--address`) selects the account
+to read or trade while the key still signs. Leave it empty to use the key's own
+address; set it when the signing key is an API wallet for another account. Check
+any address without a key:
+
+```sh
+.venv/bin/hlbot account --address 0x...
+```
+
+USDC on Hyperliquid starts on **spot** and must be moved to **perp** before it is
+collateral. The bot warns when perp equity is zero but spot USDC exists:
+
+```sh
+.venv/bin/hlbot transfer --amount 25 --to perp --key-file keys/mainnet.key
+```
 
 ## Paper
 
@@ -98,8 +113,9 @@ through the stop (a gap fills at the stop price here).
 3. Set `network = "testnet"`, `mode = "live"`.
 4. Get testnet USDC from the Hyperliquid testnet faucet (the faucet needs the
    wallet address and is UI-driven).
-5. `hlbot doctor --live --key-file keys/testnet.key`
-6. `hlbot run --key-file keys/testnet.key --i-understand-live-risk`
+5. Move faucet USDC from spot to perp: `hlbot transfer --amount N --to perp --key-file keys/testnet.key`
+6. `hlbot doctor --live --key-file keys/testnet.key`
+7. `hlbot run --key-file keys/testnet.key --i-understand-live-risk`
 
 Testnet is a separate exchange with thinner books. A testnet pass does not prove
 mainnet fills.
@@ -117,7 +133,8 @@ hlbot run --key-file keys/mainnet.key --i-understand-live-risk
 
 Before the first funded run:
 
-- Fund the account and confirm `doctor` shows the expected address and equity.
+- Fund the account, move USDC to perp, and confirm `doctor` shows the expected
+  address and perp equity.
 - Confirm `max_leverage` is at or below the coin's maximum (startup checks it).
 - Confirm the account has no other open positions; the bot halts on foreign coins.
 - Consider `use_isolated_margin = true` (the default) so one market cannot drain
