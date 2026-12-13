@@ -100,6 +100,11 @@ class LiveBroker:
         self.state: AccountState | None = None
         self.stop_oid: int | None = None
         self.tp_oid: int | None = None
+        self.unified = False
+        try:
+            self.unified = info.user_abstraction(address) == "unifiedAccount"
+        except Exception:
+            pass
         try:
             self.exchange.update_leverage(int(cfg.max_leverage), cfg.coin,
                                           is_cross=not cfg.use_isolated_margin)
@@ -124,7 +129,13 @@ class LiveBroker:
 
     def account_equity(self) -> float:
         raw = self.info.user_state(self.address)
-        return float(raw["marginSummary"]["accountValue"])
+        equity = float(raw["marginSummary"]["accountValue"])
+        if self.unified:
+            # A unified account draws perp margin from spot USDC; accountValue
+            # alone would read as zero and halt the bot.
+            spot = self.info.spot_state(self.address)
+            equity += sum(float(b["total"]) for b in spot.get("balances", []) if b.get("coin") == "USDC")
+        return equity
 
     def place_triggers(self, pos: Position) -> None:
         close_buy = pos.side is Side.SHORT

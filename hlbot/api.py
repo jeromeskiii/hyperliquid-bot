@@ -128,5 +128,12 @@ class InfoClient:
     def spot_state(self, address: str) -> dict[str, Any]:
         return self._post({"type": "spotClearinghouseState", "user": address})
 
+    def user_abstraction(self, address: str) -> str:
+        state = self._post({"type": "userAbstraction", "user": address})
+        return state if isinstance(state, str) else "default"
+
+    def extra_agents(self, address: str) -> list[dict[str, Any]]:
+        return self._post({"type": "extraAgents", "user": address})
+
     def open_orders(self, address: str) -> list[dict[str, Any]]:
         return self._post({"type": "openOrders", "user": address})

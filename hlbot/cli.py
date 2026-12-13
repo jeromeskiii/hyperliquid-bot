@@ -82,6 +82,7 @@ def cmd_init(args) -> int:
 
 
 def cmd_doctor(args) -> int:
+    failed = False
     cfg = _cfg(args)
     info = InfoClient(cfg.base_url)
     try:
@@ -113,7 +114,14 @@ def cmd_doctor(args) -> int:
             derived = Account.from_key(key).address
             print(f"ok: key loaded, signs for {derived} (key not printed)")
             if address and address.lower() != derived.lower():
-                print(f"ok: trading account {address} differs from signer (API wallet)")
+                agents = info.extra_agents(address)
+                approved = [a for a in agents if a.get("address", "").lower() == derived.lower()]
+                if approved:
+                    print(f"ok: trading account {address} has this signer approved as an API wallet")
+                else:
+                    print(f"FAIL: {derived} is not an approved API wallet for {address}; "
+                          f"approve it in the Hyperliquid app (More -> API) or use the owner key")
+                    failed = True
             address = address or derived
     else:
         print("paper mode: no key needed; pass --live to check credentials too")
@@ -125,11 +133,14 @@ def cmd_doctor(args) -> int:
             spot_usdc = sum(float(b["total"]) for b in spot.get("balances", []) if b.get("coin") == "USDC")
             perp = float(state.get("marginSummary", {}).get("accountValue", 0))
             if spot_usdc > 0 and perp == 0:
-                print(f"warn: {spot_usdc:.2f} USDC sits on spot and perp equity is 0; "
-                      f"transfer with `hlbot transfer --amount {spot_usdc:.2f} --to perp`")
+                if info.user_abstraction(address) == "unifiedAccount":
+                    print(f"ok: unified account; {spot_usdc:.2f} spot USDC is perp collateral, no transfer needed")
+                else:
+                    print(f"warn: {spot_usdc:.2f} USDC sits on spot and perp equity is 0; "
+                          f"transfer with `hlbot transfer --amount {spot_usdc:.2f} --to perp`")
         except ApiError as error:
             print(f"warn: could not read account: {error}")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_backtest(args) -> int:
