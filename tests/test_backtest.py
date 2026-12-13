@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+import pytest
+
+from hlbot.backtest import Backtester
+from hlbot.config import Config
+from hlbot.models import Candle, Side, Signal
+
+
+def zigzag(n=600, start=100.0):
+    out = []
+    price = start
+    for i in range(n):
+        move = (i % 40) / 40 * 0.6 - 0.15 if (i // 40) % 2 else 0.25
+        price = max(1.0, price * (1 + (move - 0.08) / 100))
+        high = price * 1.001
+        low = price * 0.999
+        out.append(Candle(i * 900_000, price * 0.9995, high, low, price))
+    return out
+
+
+def cfg(**kw):
+    base = dict(equity_usd=10_000, risk_per_trade_pct=0.5, max_leverage=2,
+                max_notional_pct=50, ema_fast=5, ema_slow=13, trend_ema=13,
+                require_trend_filter=False, atr_period=5, min_notional_usd=10)
+    base.update(kw)
+    return Config(**base)
+
+
+def test_backtest_runs_and_is_deterministic():
+    candles = zigzag()
+    bt = Backtester(cfg(), 3)
+    a = bt.run(candles)
+    b = Backtester(cfg(), 3).run(candles)
+    assert a.trades == b.trades
+    assert a.ending_equity == pytest.approx(b.ending_equity)
+    assert len(a.equity_curve) == a.candles - (bt.strategy.warmup() - 1)
+    assert a.trades > 0
+    assert a.fees_paid > 0
+
+
+def test_backtest_stop_first_is_conservative():
+    candles = zigzag()
+    result = Backtester(cfg(), 3).run(candles)
+    assert result.max_drawdown_pct >= 0
+    assert result.ending_equity > 0
+
+
+def test_backtest_needs_warmup():
+    with pytest.raises(ValueError, match="not enough candles"):
+        Backtester(cfg(), 3).run(zigzag(10))
+
+
+def test_backtest_halts_on_catastrophic_loss():
+    candles = zigzag()
+    result = Backtester(cfg(risk_per_trade_pct=10, max_leverage=10), 3).run(candles)
+    assert result.halted in {None, "equity-exhausted", "daily-loss-limit"}

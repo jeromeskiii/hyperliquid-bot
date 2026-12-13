@@ -1,0 +1,35 @@
+# Copy to config.toml and edit. Every value is validated at startup.
+network = "mainnet"          # mainnet | testnet (testnet is a separate exchange)
+mode = "paper"               # paper | live
+coin = "BTC"
+
+# Strategy
+interval = "15m"
+ema_fast = 12
+ema_slow = 48
+trend_ema = 200
+require_trend_filter = true
+allow_short = true
+atr_period = 14
+stop_atr = 2.0               # stop distance in ATRs
+take_profit_r = 1.5          # take profit in R multiples (0 disables)
+
+# Sizing and portfolio guards
+equity_usd = 10000.0         # paper starting equity; live uses account equity
+risk_per_trade_pct = 0.5     # equity lost if the stop is hit
+max_leverage = 3.0
+max_notional_pct = 50.0      # cap notional as % of equity
+min_notional_usd = 11.0      # Hyperliquid rejects orders below $10
+daily_loss_limit_pct = 3.0   # stop trading for the UTC day
+max_consecutive_losses = 3   # cool down after this many losses
+cooldown_minutes = 60
+
+# Execution realism / live limits
+slippage_bps = 5.0
+taker_fee_bps = 4.5
+maker_fee_bps = 1.5
+max_spread_bps = 5.0
+poll_seconds = 15
+use_isolated_margin = true
+confirm_mainnet = true       # live mainnet also needs --i-understand-live-risk
+close_on_exit = false        # market-close an open position on SIGINT/SIGTERM

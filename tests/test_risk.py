@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import pytest
+
+from hlbot.config import Config
+from hlbot.models import AccountState, Side
+from hlbot.risk import Guard, RiskError, round_price, round_size, size_position
+
+
+def cfg(**kw):
+    base = dict(equity_usd=10_000, risk_per_trade_pct=1.0, max_leverage=3.0,
+                max_notional_pct=100.0, min_notional_usd=10.0, stop_atr=2.0,
+                take_profit_r=1.5, daily_loss_limit_pct=3.0, max_consecutive_losses=2,
+                cooldown_minutes=10)
+    base.update(kw)
+    return Config(**base)
+
+
+def test_size_risks_exactly_the_configured_fraction():
+    sizing = size_position(cfg(), 10_000, Side.LONG, 100.0, 1.0, 3)
+    # stop distance 2.0 -> risk $100 -> 50 units, but 50 * 100 = 5000 <= 3x cap
+    assert sizing is not None
+    assert sizing.size == pytest.approx(50.0)
+    assert sizing.stop == pytest.approx(98.0)
+    assert (sizing.size * (100 - sizing.stop)) == pytest.approx(100.0)
+
+
+def test_short_stop_above_and_tp_below():
+    sizing = size_position(cfg(), 10_000, Side.SHORT, 100.0, 1.0, 2)
+    assert sizing is not None
+    assert sizing.stop == pytest.approx(102.0)
+    assert sizing.take_profit == pytest.approx(97.0)
+
+
+def test_leverage_cap_wins():
+    sizing = size_position(cfg(max_notional_pct=1000, risk_per_trade_pct=10), 10_000, Side.LONG, 100.0, 0.5, 2)
+    assert sizing is not None
+    assert sizing.notional <= 10_000 * 3 + 1e-6
+
+
+def test_notional_cap_wins():
+    sizing = size_position(cfg(max_notional_pct=10), 10_000, Side.LONG, 100.0, 0.1, 2)
+    assert sizing is not None
+    assert sizing.notional <= 1_000 + 1e-6
+
+
+def test_below_min_notional_returns_none():
+    assert size_position(cfg(min_notional_usd=5_000), 1_000, Side.LONG, 100.0, 0.05, 2) is None
+
+
+def test_stop_wider_than_price_returns_none():
+    assert size_position(cfg(), 10_000, Side.LONG, 5.0, 3.0, 2) is None
+
+
+def test_rounding():
+    assert round_size(1.23456, 3) == 1.234
+    assert round_price(123.456789, 2) == 123.46
+    assert round_price(0.1234567, 3) == 0.123
+    with pytest.raises(RiskError):
+        round_price(0, 2)
+
+
+def test_day_loss_limit_and_reset():
+    guard = Guard(cfg())
+    state = AccountState(equity=10_000, day_start_equity=10_000, day="2026-01-01")
+    assert guard.blocked(state, 1_767_225_600_000) is None
+    state.equity = 9_600
+    assert guard.blocked(state, 1_767_225_600_000) == "daily-loss-limit"
+    guard.roll_day(state, 1_767_312_000_000)
+    assert state.day_start_equity == 9_600
+    assert guard.blocked(state, 1_767_312_000_000) is None
+
+
+def test_consecutive_losses_start_cooldown():
+    guard = Guard(cfg(max_consecutive_losses=2, cooldown_minutes=10))
+    state = AccountState(equity=1_000, day_start_equity=1_000)
+    guard.record_close(state, -1, 1_000)
+    assert state.cooldown_until == 0
+    guard.record_close(state, -1, 2_000)
+    assert state.cooldown_until == 2_000 + 600_000
+    assert state.consecutive_losses == 0
+    assert guard.blocked(state, 3_000) == "cooldown"
+    assert guard.blocked(state, 2_000 + 600_000) is None
+
+
+def test_win_resets_streak():
+    guard = Guard(cfg())
+    state = AccountState(equity=1_000, day_start_equity=1_000)
+    guard.record_close(state, -1, 1)
+    guard.record_close(state, 2, 2)
+    assert state.consecutive_losses == 0
+    assert state.wins == 1

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Replace __PROJECT_DIR__ with the absolute checkout path, then:
+    cp deploy/com.hlbot.plist.template ~/Library/LaunchAgents/com.hlbot.plist
+    plutil -lint ~/Library/LaunchAgents/com.hlbot.plist
+    launchctl load ~/Library/LaunchAgents/com.hlbot.plist
+  Keep the checkout on an internal disk; external volumes may unmount.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.hlbot</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PROJECT_DIR__/deploy/run-hlbot.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>__PROJECT_DIR__/data/hlbot.out.log</string>
+  <key>StandardErrorPath</key><string>__PROJECT_DIR__/data/hlbot.err.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key><string>1</string>
+  </dict>
+</dict>
+</plist>

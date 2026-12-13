@@ -1,0 +1,294 @@
+"""hlbot command line."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from . import __version__
+from .api import ApiError, InfoClient
+from .backtest import MINUTES, Backtester, result_dict
+from .broker import LiveBroker, PaperBroker
+from .config import Config, ConfigError, load, load_private_key, validate
+from .engine import Engine
+from .risk import Guard
+from .state import StateStore
+from .strategy import EmaAtrStrategy
+
+ROOT = Path.cwd()
+
+
+def log(message: str) -> None:
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {message}", flush=True)
+
+
+def _cfg(args) -> Config:
+    path = Path(args.config)
+    if not path.is_file():
+        raise ConfigError(f"config not found: {path} (run `hlbot init`)")
+    return load(path)
+
+
+def _data_dir(cfg: Config, override: str | None) -> Path:
+    return Path(override).expanduser() if override else ROOT / "data" / cfg.network / cfg.coin
+
+
+def _sz_decimals(info: InfoClient, cfg: Config) -> int:
+    assets = info.meta()
+    asset = assets.get(cfg.coin)
+    if not asset:
+        raise ConfigError(f"{cfg.coin} is not a live perp on {cfg.network}")
+    if cfg.max_leverage > asset.max_leverage:
+        raise ConfigError(f"max_leverage {cfg.max_leverage} exceeds {cfg.coin} max {asset.max_leverage}")
+    return asset.sz_decimals
+
+
+def cmd_init(args) -> int:
+    target = Path(args.config)
+    if target.exists() and not args.force:
+        print(f"{target} exists (use --force to overwrite)")
+        return 1
+    example = Path(__file__).with_name("config.example.toml")
+    if not example.is_file():
+        example = Path(__file__).resolve().parent.parent / "config.example.toml"
+    shutil.copyfile(example, target)
+    print(f"wrote {target}; edit it, then run `hlbot doctor`")
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    cfg = _cfg(args)
+    info = InfoClient(cfg.base_url)
+    try:
+        assets = info.meta()
+        if cfg.coin not in assets:
+            print(f"FAIL: {cfg.coin} not listed on {cfg.network}")
+            return 1
+        asset = assets[cfg.coin]
+        mid = info.mid(cfg.coin)
+        spread = info.spread_bps(cfg.coin)
+        print(f"ok: {cfg.network} reachable, {cfg.coin} mid={mid:.2f} spread={spread:.1f}bps "
+              f"szDecimals={asset.sz_decimals} maxLeverage={asset.max_leverage}")
+    except ApiError as error:
+        print(f"FAIL: {error}")
+        return 1
+    print(f"ok: config {args.config} valid; mode={cfg.mode} interval={cfg.interval}")
+    if cfg.mode == "live" or args.live:
+        try:
+            key = load_private_key(args.key_file)
+        except ConfigError as error:
+            print(f"FAIL: {error}")
+            return 1
+        from eth_account import Account
+        address = Account.from_key(key).address
+        print(f"ok: key loaded, address {address} (key not printed)")
+        try:
+            state = info.user_state(address)
+            summary = state.get("marginSummary", {})
+            print(f"account: equity={summary.get('accountValue')} withdrawable={summary.get('withdrawable')}")
+            positions = [p["position"] for p in state.get("assetPositions", []) if float(p["position"]["szi"])]
+            print(f"open positions: {[(p['coin'], p['szi']) for p in positions] or 'none'}")
+        except ApiError as error:
+            print(f"warn: could not read account: {error}")
+    else:
+        print("paper mode: no key needed; pass --live to check credentials too")
+    return 0
+
+
+def cmd_backtest(args) -> int:
+    base = _cfg(args)
+    cfg = validate(replace(base, coin=args.coin or base.coin,
+                           interval=args.interval or base.interval))
+    end = int(time.time() * 1000)
+    start = end - args.days * 86_400_000
+    info = InfoClient(cfg.base_url)
+    try:
+        sz_decimals = _sz_decimals(info, cfg)
+        candles = info.candles(cfg.coin, cfg.interval, start, end)
+    except (ApiError, ConfigError) as error:
+        print(f"FAIL: {error}")
+        return 1
+    try:
+        result = Backtester(cfg, sz_decimals, args.funding_bps_hour).run(candles)
+    except ValueError as error:
+        print(f"FAIL: {error}")
+        return 1
+    data = result_dict(result)
+    curve = data.pop("equity_curve")
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(f"{cfg.coin} {cfg.interval} {len(candles)} candles | return {data['total_return_pct']:.2f}% "
+              f"vs buy&hold {data['buy_hold_return_pct']:.2f}% | maxDD {data['max_drawdown_pct']:.2f}%")
+        print(f"trades {data['trades']} win {data['win_rate_pct']:.1f}% PF {data['profit_factor']} "
+              f"expectancy {data['expectancy']:.3f}R fees {data['fees_paid']:.2f} sharpe {data['sharpe']:.2f}")
+        print(f"ending equity {data['ending_equity']:.2f} from {data['starting_equity']:.2f}; halted={data['halted']}")
+    if args.csv:
+        with open(args.csv, "w", encoding="utf-8") as handle:
+            handle.write("i,equity\n")
+            for i, value in enumerate(curve):
+                handle.write(f"{i},{value}\n")
+        print(f"equity curve: {args.csv}")
+    return 0
+
+
+def cmd_run(args) -> int:
+    cfg = _cfg(args)
+    data_dir = _data_dir(cfg, args.data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    info = InfoClient(cfg.base_url)
+    try:
+        sz_decimals = _sz_decimals(info, cfg)
+    except (ApiError, ConfigError) as error:
+        print(f"FAIL: {error}")
+        return 1
+
+    if cfg.mode == "live":
+        if cfg.network == "mainnet" and cfg.confirm_mainnet and not args.i_understand_live_risk:
+            print("refusing live mainnet: re-run with --i-understand-live-risk")
+            return 1
+        try:
+            key = load_private_key(args.key_file)
+        except ConfigError as error:
+            print(f"FAIL: {error}")
+            return 1
+        from eth_account import Account
+        wallet = Account.from_key(key)
+        address = os.environ.get("HL_ACCOUNT_ADDRESS", "").strip() or wallet.address
+        broker = LiveBroker(cfg, info, wallet, address, sz_decimals)
+        print(f"LIVE {cfg.network} {cfg.coin} {cfg.interval} account={address}")
+    else:
+        broker = None
+        print(f"PAPER {cfg.network} data {cfg.coin} {cfg.interval} equity={cfg.equity_usd}")
+
+    store = StateStore(data_dir / "state.json")
+    state = store.load(cfg.equity_usd)
+    if broker is None:
+        broker = PaperBroker(cfg, sz_decimals, state)
+    else:
+        broker.attach(state)
+    engine = Engine(cfg, info, broker, store, EmaAtrStrategy(cfg), Guard(cfg), data_dir, log)
+
+    def stop(signum, frame):
+        del signum, frame
+        log("stopping")
+        engine.shutdown()
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+
+    log(f"equity={state.equity:.2f} position={state.position}")
+    try:
+        engine.run(once=args.once)
+    finally:
+        store.save(engine.state)
+        info.close()
+    log("done")
+    return 0
+
+
+def cmd_status(args) -> int:
+    cfg = _cfg(args)
+    path = _data_dir(cfg, args.data_dir) / "status.json"
+    if not path.is_file():
+        print(f"no status at {path}")
+        return 1
+    print(path.read_text(encoding="utf-8"))
+    return 0
+
+
+def cmd_halt(args) -> int:
+    cfg = _cfg(args)
+    path = _data_dir(cfg, args.data_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "KILL").write_text("manual halt\n", encoding="utf-8")
+    print(f"halted new entries ({path / 'KILL'}); open position keeps its stop")
+    return 0
+
+
+def cmd_resume(args) -> int:
+    cfg = _cfg(args)
+    path = _data_dir(cfg, args.data_dir) / "KILL"
+    if path.exists():
+        path.unlink()
+        print("resumed")
+    else:
+        print("not halted")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="hlbot", description="Guarded EMA/ATR Hyperliquid perp bot")
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def common(p):
+        p.add_argument("--config", default="config.toml")
+
+    p = sub.add_parser("init", help="write config.example.toml to the config path")
+    common(p)
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("doctor", help="check connectivity, config and credentials")
+    common(p)
+    p.add_argument("--key-file")
+    p.add_argument("--live", action="store_true")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("backtest", help="run the strategy over historical candles")
+    common(p)
+    p.add_argument("--days", type=int, default=90)
+    p.add_argument("--coin")
+    p.add_argument("--interval", choices=sorted(MINUTES))
+    p.add_argument("--funding-bps-hour", type=float, default=0.0)
+    p.add_argument("--csv")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_backtest)
+
+    p = sub.add_parser("run", help="trade (paper by default)")
+    common(p)
+    p.add_argument("--key-file")
+    p.add_argument("--data-dir")
+    p.add_argument("--once", action="store_true")
+    p.add_argument("--i-understand-live-risk", action="store_true")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("status", help="show the last bot status")
+    common(p)
+    p.add_argument("--data-dir")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("halt", help="block new entries")
+    common(p)
+    p.add_argument("--data-dir")
+    p.set_defaults(func=cmd_halt)
+
+    p = sub.add_parser("resume", help="clear a halt")
+    common(p)
+    p.add_argument("--data-dir")
+    p.set_defaults(func=cmd_resume)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except ConfigError as error:
+        print(f"config error: {error}", file=sys.stderr)
+        return 1
+    except (ApiError, RuntimeError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

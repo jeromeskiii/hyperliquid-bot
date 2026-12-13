@@ -1,0 +1,123 @@
+"""Validated configuration loaded from TOML.
+
+The bot refuses to start on an unknown key or an out-of-range value, so a typo
+cannot silently change risk. Secrets never live in the config file; the private
+key comes from the environment or a mode-0600 key file.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+INTERVALS = {
+    "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d", "3d", "1w", "1M",
+}
+NETWORKS = {"mainnet", "testnet"}
+MODES = {"paper", "live"}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Config:
+    network: str = "mainnet"
+    mode: str = "paper"
+    coin: str = "BTC"
+    interval: str = "15m"
+    ema_fast: int = 12
+    ema_slow: int = 48
+    trend_ema: int = 200
+    require_trend_filter: bool = True
+    allow_short: bool = True
+    atr_period: int = 14
+    stop_atr: float = 2.0
+    take_profit_r: float = 1.5
+    equity_usd: float = 10_000.0
+    risk_per_trade_pct: float = 0.5
+    max_leverage: float = 3.0
+    max_notional_pct: float = 50.0
+    min_notional_usd: float = 11.0
+    daily_loss_limit_pct: float = 3.0
+    max_consecutive_losses: int = 3
+    cooldown_minutes: int = 60
+    slippage_bps: float = 5.0
+    taker_fee_bps: float = 4.5
+    maker_fee_bps: float = 1.5
+    max_spread_bps: float = 5.0
+    poll_seconds: int = 15
+    use_isolated_margin: bool = True
+    confirm_mainnet: bool = True
+    close_on_exit: bool = False
+
+    @property
+    def base_url(self) -> str:
+        if self.network == "testnet":
+            return "https://api.hyperliquid-testnet.xyz"
+        return "https://api.hyperliquid.xyz"
+
+    @property
+    def ws_url(self) -> str:
+        if self.network == "testnet":
+            return "wss://api.hyperliquid-testnet.xyz/ws"
+        return "wss://api.hyperliquid.xyz/ws"
+
+
+def _check(condition: bool, message: str) -> None:
+    if not condition:
+        raise ConfigError(message)
+
+
+def validate(cfg: Config) -> Config:
+    _check(cfg.network in NETWORKS, f"network must be one of {sorted(NETWORKS)}")
+    _check(cfg.mode in MODES, f"mode must be one of {sorted(MODES)}")
+    _check(bool(cfg.coin.strip()), "coin is required")
+    _check(cfg.interval in INTERVALS, f"interval must be one of {sorted(INTERVALS)}")
+    _check(2 <= cfg.ema_fast < cfg.ema_slow <= 1000, "require 2 <= ema_fast < ema_slow <= 1000")
+    _check(cfg.trend_ema >= cfg.ema_slow, "trend_ema must be >= ema_slow")
+    _check(cfg.atr_period >= 2, "atr_period must be >= 2")
+    _check(cfg.stop_atr > 0, "stop_atr must be > 0")
+    _check(cfg.take_profit_r >= 0, "take_profit_r must be >= 0")
+    _check(cfg.equity_usd > 0, "equity_usd must be > 0")
+    _check(0 < cfg.risk_per_trade_pct <= 10, "risk_per_trade_pct must be in (0, 10]")
+    _check(0 < cfg.max_leverage <= 50, "max_leverage must be in (0, 50]")
+    _check(0 < cfg.max_notional_pct <= 1000, "max_notional_pct must be in (0, 1000]")
+    _check(cfg.min_notional_usd >= 10, "min_notional_usd must be >= 10")
+    _check(0 < cfg.daily_loss_limit_pct <= 100, "daily_loss_limit_pct must be in (0, 100]")
+    _check(cfg.max_consecutive_losses >= 1, "max_consecutive_losses must be >= 1")
+    _check(cfg.cooldown_minutes >= 0, "cooldown_minutes must be >= 0")
+    _check(0 <= cfg.slippage_bps <= 200, "slippage_bps must be in [0, 200]")
+    _check(0 <= cfg.taker_fee_bps <= 100, "taker_fee_bps must be in [0, 100]")
+    _check(0 <= cfg.maker_fee_bps <= 100, "maker_fee_bps must be in [0, 100]")
+    _check(0 <= cfg.max_spread_bps <= 500, "max_spread_bps must be in [0, 500]")
+    _check(cfg.poll_seconds >= 3, "poll_seconds must be >= 3")
+    return cfg
+
+
+def load(path: str | Path) -> Config:
+    raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    known = {f.name for f in fields(Config)}
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        raise ConfigError(f"unknown config key(s): {', '.join(unknown)}")
+    return validate(Config(**raw))
+
+
+def load_private_key(key_file: str | Path | None = None) -> str:
+    """Environment first, then an explicit mode-0600 key file."""
+    env = os.environ.get("HL_PRIVATE_KEY", "").strip()
+    if env:
+        return env
+    if key_file:
+        path = Path(key_file).expanduser()
+        _check(path.is_file(), f"key file not found: {path}")
+        if path.stat().st_mode & 0o077:
+            raise ConfigError(f"key file {path} must be mode 0600 (chmod 600)")
+        key = path.read_text(encoding="utf-8").strip()
+        if key:
+            return key
+    raise ConfigError("no private key: set HL_PRIVATE_KEY or pass --key-file (mode 0600)")

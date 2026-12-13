@@ -1,0 +1,215 @@
+"""Execution backends: a deterministic paper book and the signed live exchange."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from .api import InfoClient
+from .config import Config
+from .models import AccountState, Candle, ExitReason, Fill, Position, Side
+from .risk import round_price, round_size
+
+
+class BrokerError(RuntimeError):
+    pass
+
+
+def _apply_slippage(price: float, side: Side, bps: float, opening: bool) -> float:
+    # Opening long or closing short pays up; opening short or closing long sells down.
+    direction = side.sign if opening else -side.sign
+    return price * (1 + direction * bps / 10_000)
+
+
+class PaperBroker:
+    """Fills at a reference price plus slippage; stops are checked intrabar, stop first."""
+
+    def __init__(self, cfg: Config, sz_decimals: int, state: AccountState) -> None:
+        self.cfg = cfg
+        self.sz_decimals = sz_decimals
+        self.state = state
+
+    def open(self, side: Side, size: float, ts: int, ref_price: float) -> Fill:
+        if self.state.position:
+            raise BrokerError("paper position already open")
+        px = _apply_slippage(ref_price, side, self.cfg.slippage_bps, opening=True)
+        size = round_size(size, self.sz_decimals)
+        if size <= 0:
+            raise BrokerError("size rounds to zero")
+        fee = px * size * self.cfg.taker_fee_bps / 10_000
+        self.state.equity -= fee
+        self.state.fees_paid += fee
+        self.state.position = Position(side, size, px, 0.0, None, ts, fee)
+        fill = Fill(ts, side, size, px, fee, "entry")
+        self.state.fills.append(fill)
+        return fill
+
+    def close(self, ts: int, ref_price: float, reason: str) -> Fill:
+        pos = self.state.position
+        if not pos:
+            raise BrokerError("no paper position to close")
+        px = _apply_slippage(ref_price, pos.side, self.cfg.slippage_bps, opening=False)
+        fee = px * pos.size * self.cfg.taker_fee_bps / 10_000
+        pnl = (px - pos.entry) * pos.size * pos.side.sign
+        self.state.equity += pnl - fee
+        self.state.realized_pnl += pnl - fee
+        self.state.fees_paid += fee
+        self.state.trades += 1
+        fill = Fill(ts, pos.side, pos.size, px, fee, reason, pnl - fee)
+        self.state.fills.append(fill)
+        self.state.position = None
+        return fill
+
+    def check_candle(self, candle: Candle, funding_hour: float | None = None) -> Fill | None:
+        """Apply funding then stop/TP against this candle, stop first."""
+        pos = self.state.position
+        if funding_hour is not None and pos:
+            self.state.equity -= pos.notional * funding_hour * pos.side.sign
+        if not pos:
+            return None
+        stop_hit = candle.low <= pos.stop if pos.side is Side.LONG else candle.high >= pos.stop
+        if stop_hit:
+            return self.close(candle.ts, pos.stop, ExitReason.STOP.value)
+        if pos.take_profit is not None:
+            tp_hit = candle.high >= pos.take_profit if pos.side is Side.LONG else candle.low <= pos.take_profit
+            if tp_hit:
+                return self.close(candle.ts, pos.take_profit, ExitReason.TAKE_PROFIT.value)
+        return None
+
+    def mark(self) -> float:
+        pos = self.state.position
+        return pos.entry if pos else self.state.equity
+
+    def equity(self, mark: float) -> float:
+        pos = self.state.position
+        return self.state.equity + (pos.unrealized(mark) if pos else 0.0)
+
+
+class LiveBroker:
+    """Signed SDK execution. Orders are market (IOC) plus reduce-only triggers."""
+
+    def __init__(self, cfg: Config, info: InfoClient, wallet: Any, address: str,
+                 sz_decimals: int) -> None:
+        from hyperliquid.exchange import Exchange
+
+        self.cfg = cfg
+        self.info = info
+        self.address = address
+        self.sz_decimals = sz_decimals
+        self.exchange = Exchange(wallet, base_url=cfg.base_url, account_address=address)
+        self.state: AccountState | None = None
+        self.stop_oid: int | None = None
+        self.tp_oid: int | None = None
+        try:
+            self.exchange.update_leverage(int(cfg.max_leverage), cfg.coin,
+                                          is_cross=not cfg.use_isolated_margin)
+        except Exception as error:  # leverage is not fatal; order will still be guarded
+            print(f"warn: could not set leverage: {error}")
+
+    def attach(self, state: AccountState) -> None:
+        self.state = state
+
+    def _positions(self) -> list[dict]:
+        raw = self.info.user_state(self.address)
+        return [p for p in raw.get("assetPositions", []) if float(p["position"]["szi"]) != 0]
+
+    def reconcile(self) -> dict | None:
+        """Return the exchange position for this coin, or None. Raise on other coins."""
+        positions = self._positions()
+        mine = [p for p in positions if p["position"]["coin"] == self.cfg.coin]
+        if len(positions) > len(mine):
+            others = [p["position"]["coin"] for p in positions if p["position"]["coin"] != self.cfg.coin]
+            raise BrokerError(f"unexpected positions on other coins: {others}")
+        return mine[0] if mine else None
+
+    def account_equity(self) -> float:
+        raw = self.info.user_state(self.address)
+        return float(raw["marginSummary"]["accountValue"])
+
+    def place_triggers(self, pos: Position) -> None:
+        close_buy = pos.side is Side.SHORT
+        stop_px = round_price(pos.stop, self.sz_decimals)
+        res = self.exchange.order(self.cfg.coin, close_buy, pos.size, stop_px,
+                                  {"trigger": {"triggerPx": stop_px, "isMarket": True, "tpsl": "sl"}},
+                                  reduce_only=True)
+        self.stop_oid = self._oid(res)
+        if pos.take_profit is not None:
+            tp_px = round_price(pos.take_profit, self.sz_decimals)
+            res = self.exchange.order(self.cfg.coin, close_buy, pos.size, tp_px,
+                                      {"trigger": {"triggerPx": tp_px, "isMarket": True, "tpsl": "tp"}},
+                                      reduce_only=True)
+            self.tp_oid = self._oid(res)
+
+    @staticmethod
+    def _statuses(res: dict) -> list[dict]:
+        if res.get("status") != "ok":
+            raise BrokerError(f"order rejected: {res}")
+        data = res.get("response", {}).get("data", {})
+        return data.get("statuses") or []
+
+    def _oid(self, res: dict) -> int | None:
+        for status in self._statuses(res):
+            if "resting" in status:
+                return int(status["resting"]["oid"])
+            if "filled" in status:
+                return int(status["filled"].get("oid", 0)) or None
+        return None
+
+    def open(self, side: Side, size: float, ts: int, ref_price: float) -> Fill:
+        size = round_size(size, self.sz_decimals)
+        res = self.exchange.market_open(self.cfg.coin, side is Side.LONG, size, ref_price,
+                                        slippage=max(0.005, self.cfg.slippage_bps / 10_000))
+        statuses = self._statuses(res)
+        filled = next((s["filled"] for s in statuses if "filled" in s), None)
+        if not filled:
+            raise BrokerError(f"entry not filled: {statuses}")
+        px = float(filled["avgPx"])
+        got = float(filled["totalSz"])
+        fee = px * got * self.cfg.taker_fee_bps / 10_000
+        pos = Position(side, got, px, 0.0, None, ts, fee)
+        if self.state:
+            self.state.equity -= fee
+            self.state.fees_paid += fee
+            self.state.position = pos
+            self.state.fills.append(Fill(ts, side, got, px, fee, "entry"))
+        return Fill(ts, side, got, px, fee, "entry")
+
+    def close(self, ts: int, ref_price: float, reason: str) -> Fill:
+        if self.state is None or self.state.position is None:
+            raise BrokerError("no live position to close")
+        for oid in (self.stop_oid, self.tp_oid):
+            if oid:
+                try:
+                    self.exchange.cancel(self.cfg.coin, oid)
+                except Exception:
+                    pass
+        pos = self.state.position
+        res = self.exchange.market_close(self.cfg.coin, pos.size)
+        statuses = self._statuses(res)
+        filled = next((s["filled"] for s in statuses if "filled" in s), None)
+        if not filled:
+            raise BrokerError(f"close not filled: {statuses}")
+        px = float(filled["avgPx"])
+        got = float(filled["totalSz"])
+        fee = px * got * self.cfg.taker_fee_bps / 10_000
+        pnl = (px - pos.entry) * pos.size * pos.side.sign
+        if self.state:
+            self.state.equity += pnl - fee
+            self.state.realized_pnl += pnl - fee
+            self.state.fees_paid += fee
+            self.state.trades += 1
+            self.state.fills.append(Fill(ts, pos.side, got, px, fee, reason, pnl - fee))
+            self.state.position = None
+        self.stop_oid = self.tp_oid = None
+        return Fill(ts, pos.side, got, px, fee, reason, pnl - fee)
+
+    def check_candle(self, candle: Candle, funding_hour: float | None = None) -> Fill | None:
+        """Local detection only: the exchange owns the actual trigger."""
+        return None
+
+    def equity(self, mark: float) -> float:
+        return self.account_equity()
+
+
+def size_is_valid(size: float) -> bool:
+    return math.isfinite(size) and size > 0

@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import pytest
+
+from hlbot.config import Config
+from hlbot.engine import INTERVAL_MS, Engine
+from hlbot.models import Candle, Side, Signal
+from hlbot.risk import Guard, utc_day
+from hlbot.broker import PaperBroker
+from hlbot.state import StateStore
+
+
+class FakeInfo:
+    def __init__(self, last_ts):
+        self.last_ts = last_ts
+        self.spread = 1.0
+        self.candles_calls = 0
+
+    def candles(self, coin, interval, start, end):
+        self.candles_calls += 1
+        step = INTERVAL_MS["15m"]
+        return [Candle(self.last_ts - step * i, 100, 100.4, 99.6, 100) for i in range(60, -1, -1)]
+
+    def mid(self, coin):
+        return 100.0
+
+    def spread_bps(self, coin):
+        return self.spread
+
+    def funding(self, coin):
+        return 0.0
+
+
+class FakeStrategy:
+    def __init__(self, side=Side.LONG):
+        self.side = side
+        self.calls = 0
+
+    def warmup(self):
+        return 2
+
+    def evaluate(self, candles):
+        self.calls += 1
+        if self.calls == 1:
+            return Signal(self.side, "fake", 1.0)
+        return Signal(None, "none", 1.0)
+
+
+def cfg(**kw):
+    base = dict(coin="BTC", interval="15m", equity_usd=10_000, risk_per_trade_pct=1.0,
+                max_leverage=2, max_notional_pct=50, min_notional_usd=10,
+                ema_fast=2, ema_slow=3, trend_ema=3, require_trend_filter=False,
+                atr_period=2, poll_seconds=3)
+    base.update(kw)
+    return Config(**base)
+
+
+def build(tmp_path, now_ts, side=Side.LONG, **kw):
+    c = cfg(**kw)
+    info = FakeInfo(now_ts - INTERVAL_MS["15m"])
+    store = StateStore(tmp_path / "state.json")
+    state = store.load(c.equity_usd)
+    broker = PaperBroker(c, 2, state)
+    engine = Engine(c, info, broker, store, FakeStrategy(side), Guard(c), tmp_path, lambda m: None)
+    return engine, broker, info
+
+
+def closed_now(last_ts):
+    return last_ts + INTERVAL_MS["15m"]
+
+
+def test_opens_on_signal(tmp_path):
+    now = 1_800_000_000_000
+    engine, broker, _ = build(tmp_path, now)
+    assert engine.step(now) == "open:long"
+    assert engine.state.position is not None
+    assert engine.state.position.side is Side.LONG
+    pos = engine.state.position
+    risk = pos.entry - pos.stop
+    assert risk > 0
+    assert pos.take_profit - pos.entry == pytest.approx(1.5 * risk)
+
+
+def test_short_signal(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, _ = build(tmp_path, now, side=Side.SHORT)
+    assert engine.step(now) == "open:short"
+    assert engine.state.position.side is Side.SHORT
+
+
+def test_kill_file_blocks_entry(tmp_path):
+    now = 1_800_000_000_000
+    (tmp_path / "KILL").write_text("halt")
+    engine, _, _ = build(tmp_path, now)
+    assert engine.step(now) == "flat"
+    assert engine.state.position is None
+
+
+def test_spread_blocks_entry(tmp_path):
+    now = 1_800_000_000_000
+    engine, broker, info = build(tmp_path, now)
+    info.spread = 99
+    assert engine.step(now) == "flat"
+    assert engine.state.position is None
+
+
+def test_day_guard_blocks_entry(tmp_path):
+    now = 1_800_000_000_000
+    engine, broker, _ = build(tmp_path, now)
+    engine.state.equity = 9_000
+    engine.state.day_start_equity = 10_000
+    engine.state.day = utc_day(now)
+    assert engine.step(now) == "flat"
+    assert engine.state.position is None
+
+
+def test_stop_exit(tmp_path):
+    now = 1_800_000_000_000
+    engine, broker, info = build(tmp_path, now)
+    engine.state.last_candle_ts = info.last_ts
+    broker.open(Side.LONG, 10, info.last_ts, 100.0)
+    engine.state.position.stop = 99.0
+    info.candles = lambda coin, interval, start, end: [
+        Candle(info.last_ts - 900_000, 100, 100, 100, 100),
+        Candle(info.last_ts, 100, 105, 98, 99),
+    ]
+    outcome = engine.step(now)
+    assert outcome.startswith("exit:stop")
+    assert engine.state.position is None
+    assert engine.state.losses == 1
+
+
+def test_status_written(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, _ = build(tmp_path, now)
+    engine.step(now)
+    assert (tmp_path / "status.json").is_file()
+
+
+def test_live_first_start_adopts_account_equity(tmp_path, monkeypatch):
+    from hlbot.broker import LiveBroker
+
+    class Ex:
+        def __init__(self, *a, **k): pass
+        def update_leverage(self, *a, **k): pass
+
+    class Info(FakeInfo):
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": "543.21"}}
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    c = cfg()
+    monkeypatch.setattr("hlbot.engine.INTERVAL_MS", INTERVAL_MS)
+    info = Info(1_800_000_000_000)
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    store = StateStore(tmp_path / "state.json")
+    engine = Engine(c, info, broker, store, FakeStrategy(), Guard(c), tmp_path, lambda m: None)
+    engine.reconcile_start()
+    assert engine.state.equity == 543.21
+    assert engine.state.day_start_equity == 543.21
+
+
+def test_live_opposite_signal_closes(tmp_path, monkeypatch):
+    from hlbot.broker import LiveBroker
+    from hlbot.models import Position
+
+    class Ex:
+        def __init__(self, *a, **k): self.cancelled = []
+        def update_leverage(self, *a, **k): pass
+        def cancel(self, *a, **k): self.cancelled.append(a)
+        def market_close(self, name, sz=None):
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": str(sz), "avgPx": "100.5", "oid": 2}}]}}}
+
+    class Info(FakeInfo):
+        def user_state(self, address):
+            return {"assetPositions": [{"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}}],
+                    "marginSummary": {"accountValue": "1000"}}
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    now = 1_800_000_000_000
+    c = cfg()
+    info = Info(now - INTERVAL_MS["15m"])
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    store = StateStore(tmp_path / "state.json")
+    engine = Engine(c, info, broker, store, FakeStrategy(side=Side.SHORT), Guard(c), tmp_path, lambda m: None)
+    engine.state.position = Position(Side.LONG, 1, 100.0, 99.0, 102.0, info.last_ts)
+    engine.state.last_candle_ts = info.last_ts - INTERVAL_MS["15m"]
+    assert engine.step(now) == "exit:signal"
+    assert engine.state.position is None

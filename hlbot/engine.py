@@ -1,0 +1,261 @@
+"""The live/paper loop: closed-candle decisions, exits first, one position max."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .api import ApiError, InfoClient
+from .broker import BrokerError, LiveBroker, PaperBroker
+from .config import Config
+from .models import Candle, ExitReason, Fill, Position, Side
+from .risk import Guard, size_position
+from .state import StateStore
+from .strategy import EmaAtrStrategy
+
+INTERVAL_MS = {
+    "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
+    "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "8h": 28_800_000,
+    "12h": 43_200_000, "1d": 86_400_000, "3d": 259_200_000, "1w": 604_800_000,
+    "1M": 2_592_000_000,
+}
+
+
+class Engine:
+    def __init__(self, cfg: Config, info: InfoClient, broker: Any, store: StateStore,
+                 strategy: EmaAtrStrategy, guard: Guard, data_dir: str | Path,
+                 log: Callable[[str], None] = print) -> None:
+        self.cfg = cfg
+        self.info = info
+        self.broker = broker
+        self.store = store
+        self.strategy = strategy
+        self.guard = guard
+        self.data_dir = Path(data_dir)
+        self.log = log
+        self.state = store.load(cfg.equity_usd)
+        self.sz_decimals = 0
+        self.stopping = False
+        # Both brokers keep the same state object the engine persists.
+        broker.state = self.state
+        if isinstance(broker, LiveBroker):
+            broker.attach(self.state)
+
+    # -- helpers ---------------------------------------------------------
+    @property
+    def kill_file(self) -> Path:
+        return self.data_dir / "KILL"
+
+    def write_status(self, blocked: str | None, mark: float | None, error: str | None = None) -> None:
+        pos = self.state.position
+        payload = {
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "network": self.cfg.network, "mode": self.cfg.mode, "coin": self.cfg.coin,
+            "equity": round(self.state.equity, 2),
+            "position": None if not pos else {
+                "side": pos.side.value, "size": pos.size, "entry": pos.entry,
+                "stop": pos.stop, "take_profit": pos.take_profit,
+                "unrealized": round(pos.unrealized(mark), 2) if mark else None,
+            },
+            "blocked": blocked, "halted": self.state.halted_reason,
+            "day": self.state.day, "day_loss_pct": round(self.guard.day_loss_pct(self.state), 2),
+            "trades": self.state.trades, "wins": self.state.wins, "losses": self.state.losses,
+            "error": error,
+        }
+        path = self.data_dir / "status.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+    def _after_close(self, pnl: float, now_ms: int) -> None:
+        self.guard.record_close(self.state, pnl, now_ms)
+        self.log(f"closed pnl={pnl:.2f} equity={self.state.equity:.2f} "
+                 f"consec_losses={self.state.consecutive_losses}")
+        self.store.save(self.state)
+
+    def _closed(self, now_ms: int) -> list[Candle]:
+        interval_ms = INTERVAL_MS[self.cfg.interval]
+        start = now_ms - interval_ms * (self.strategy.warmup() + 5)
+        candles = self.info.candles(self.cfg.coin, self.cfg.interval, start, now_ms)
+        return [c for c in candles if c.ts + interval_ms <= now_ms]
+
+    def _mark(self) -> float:
+        try:
+            return self.info.mid(self.cfg.coin)
+        except ApiError:
+            return self.state.position.entry if self.state.position else self.state.equity
+
+    # -- live reconciliation --------------------------------------------
+    def reconcile_start(self) -> None:
+        if not isinstance(self.broker, LiveBroker):
+            return
+        if not self.state.last_candle_ts and not self.state.fills:
+            # First live start: the account is the truth, not the paper default.
+            equity = self.broker.account_equity()
+            self.state.equity = equity
+            self.state.day_start_equity = equity
+            self.log(f"account equity {equity:.2f}")
+        exchange_pos = self.broker.reconcile()
+        local = self.state.position
+        if exchange_pos is None and local is None:
+            return
+        if exchange_pos is None and local is not None:
+            self.state.halted_reason = "state has a position the exchange does not; inspect"
+            self.log(f"HALT: {self.state.halted_reason}")
+            return
+        ex = exchange_pos["position"]
+        ex_size = abs(float(ex["szi"]))
+        ex_side = Side.LONG if float(ex["szi"]) > 0 else Side.SHORT
+        if local is None:
+            self.state.position = Position(ex_side, ex_size, float(ex["entryPx"]), 0.0, None, 0)
+            self.log(f"adopted exchange position {ex_side.value} {ex_size} @ {ex['entryPx']}")
+        elif local.side is not ex_side or abs(local.size - ex_size) > 10**-self.sz_decimals:
+            self.state.halted_reason = (
+                f"position mismatch: local {local.side.value} {local.size} vs exchange {ex_side.value} {ex_size}")
+            self.log(f"HALT: {self.state.halted_reason}")
+        else:
+            self.log("exchange position matches state")
+        self.store.save(self.state)
+
+    def _check_live_closed(self, now_ms: int, mark: float, prior_equity: float) -> bool:
+        if not isinstance(self.broker, LiveBroker) or not self.state.position:
+            return False
+        try:
+            exchange_pos = self.broker.reconcile()
+        except BrokerError as error:
+            self.log(f"warn: reconcile failed: {error}")
+            return False
+        if exchange_pos is not None:
+            return False
+        # The exchange-side stop or take-profit fired. Realized PnL is read from
+        # the account delta, not guessed from the candle.
+        pos = self.state.position
+        try:
+            equity = self.broker.account_equity()
+        except Exception:
+            equity = self.state.equity
+        pnl = equity - prior_equity
+        self.state.equity = equity
+        if pos.take_profit:
+            reason = ExitReason.TAKE_PROFIT.value
+        else:
+            reason = "exchange"
+        self.state.fills.append(Fill(now_ms, pos.side, pos.size, mark, 0.0, reason, pnl))
+        self.state.position = None
+        self.broker.stop_oid = self.broker.tp_oid = None
+        self._after_close(pnl, now_ms)
+        return True
+
+    # -- one iteration ---------------------------------------------------
+    def step(self, now_ms: int | None = None) -> str:
+        now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        self.guard.roll_day(self.state, now_ms)
+        manual = self.kill_file.exists()
+        blocked = self.guard.blocked(self.state, now_ms, manual)
+        mark = self._mark()
+
+        if isinstance(self.broker, LiveBroker):
+            prior_equity = self.state.equity
+            try:
+                self.state.equity = self.broker.account_equity()
+            except Exception as error:
+                self.write_status(blocked, mark, f"equity read: {error}")
+                return "equity-error"
+            if self._check_live_closed(now_ms, mark, prior_equity):
+                blocked = self.guard.blocked(self.state, now_ms, manual)
+                self.write_status(blocked, mark)
+                return "exchange-close"
+
+        interval_ms = INTERVAL_MS[self.cfg.interval]
+        candles = self._closed(now_ms)
+        if not candles:
+            self.write_status(blocked, mark, "no candles")
+            return "no-candles"
+        latest = candles[-1]
+        is_new = latest.ts > self.state.last_candle_ts
+        if is_new:
+            self.state.last_candle_ts = latest.ts
+
+        if self.state.position:
+            funding = self.info.funding(self.cfg.coin) if isinstance(self.broker, PaperBroker) else None
+            fill = self.broker.check_candle(latest, funding)
+            if fill:
+                # The paper book has already applied and cleared the position.
+                self._after_close(fill.pnl, latest.ts)
+                self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
+                return f"exit:{fill.reason}"
+            if is_new:
+                # Live stops are exchange-side, so an opposite cross is the one
+                # exit this loop must perform itself.
+                signal = self.strategy.evaluate(candles)
+                if signal.side is not None and signal.side is not self.state.position.side:
+                    fill = self.broker.close(latest.ts, latest.close, ExitReason.SIGNAL.value)
+                    self._after_close(fill.pnl, latest.ts)
+                    self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
+                    return f"exit:{fill.reason}"
+        elif is_new:
+            signal = self.strategy.evaluate(candles)
+            if signal.side and not blocked and self._fresh(latest, now_ms) and self._spread_ok():
+                sizing = size_position(self.cfg, self.state.equity, signal.side, mark,
+                                       signal.atr, self.sz_decimals)
+                if sizing:
+                    fill = self.broker.open(signal.side, sizing.size, latest.ts, mark)
+                    pos = self.state.position
+                    assert pos is not None
+                    # Anchor the stop/TP to the actual fill, not the pre-trade
+                    # reference, so slippage cannot shrink the R multiple.
+                    distance = signal.atr * self.cfg.stop_atr
+                    pos.stop = fill.price - distance if signal.side is Side.LONG else fill.price + distance
+                    pos.take_profit = (None if self.cfg.take_profit_r <= 0 else
+                                       fill.price + distance * self.cfg.take_profit_r if signal.side is Side.LONG
+                                       else fill.price - distance * self.cfg.take_profit_r)
+                    if isinstance(self.broker, LiveBroker):
+                        self.broker.place_triggers(pos)
+                    self.log(f"opened {signal.side.value} {fill.size} @ {fill.price:.2f} "
+                             f"stop={pos.stop:.2f} tp={pos.take_profit}")
+                    self.store.save(self.state)
+                    self.write_status(None, mark)
+                    return f"open:{signal.side.value}"
+            self.write_status(blocked, mark)
+            return "flat"
+        self.write_status(blocked, mark)
+        return "hold"
+
+    def _fresh(self, candle: Candle, now_ms: int) -> bool:
+        return now_ms - candle.ts <= 2 * INTERVAL_MS[self.cfg.interval]
+
+    def _spread_ok(self) -> bool:
+        try:
+            spread = self.info.spread_bps(self.cfg.coin)
+        except ApiError:
+            return False
+        if spread > self.cfg.max_spread_bps:
+            self.log(f"spread {spread:.1f}bps > {self.cfg.max_spread_bps}")
+            return False
+        return True
+
+    def run(self, once: bool = False) -> None:
+        self.reconcile_start()
+        while not self.stopping:
+            try:
+                outcome = self.step()
+                if outcome not in {"hold", "flat"}:
+                    self.log(outcome)
+            except (ApiError, BrokerError) as error:
+                self.log(f"error: {error}")
+                self.write_status(None, None, str(error))
+            if once:
+                return
+            time.sleep(self.cfg.poll_seconds)
+
+    def shutdown(self) -> None:
+        self.stopping = True
+        if self.cfg.close_on_exit and self.state.position:
+            now_ms = int(time.time() * 1000)
+            fill = self.broker.close(now_ms, self._mark(), ExitReason.SHUTDOWN.value)
+            self._after_close(fill.pnl, now_ms)
+            self.log(f"closed on shutdown at {fill.price:.2f}")
