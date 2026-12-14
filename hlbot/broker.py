@@ -206,11 +206,36 @@ class LiveBroker:
                 return int(status["filled"].get("oid", 0)) or None
         return None
 
+    def _open_once(self, side: Side, size: float, ref_price: float) -> dict:
+        return self.exchange.market_open(self.cfg.coin, side is Side.LONG, size, ref_price,
+                                         slippage=max(0.005, self.cfg.slippage_bps / 10_000))
+
+    def _materialize(self, side: Side, size: float, ref_price: float) -> None:
+        """Rest and cancel a far limit so the unified account has a margin hold.
+
+        Until collateral has been held for perp once, a fresh process's first
+        aggressive order is rejected with "User or API Wallet ... does not
+        exist"; a resting order materializes the account. Best effort: the
+        caller retries regardless.
+        """
+        far = ref_price * (0.95 if side is Side.LONG else 1.05)
+        res = self.exchange.order(self.cfg.coin, side is Side.LONG, size, round_price(far, self.sz_decimals),
+                                  {"limit": {"tif": "Gtc"}})
+        for status in self._statuses(res):
+            oid = status.get("resting", {}).get("oid")
+            if oid:
+                self.exchange.cancel(self.cfg.coin, int(oid))
+
     def open(self, side: Side, size: float, ts: int, ref_price: float) -> Fill:
         size = round_size(size, self.sz_decimals)
-        res = self.exchange.market_open(self.cfg.coin, side is Side.LONG, size, ref_price,
-                                        slippage=max(0.005, self.cfg.slippage_bps / 10_000))
-        statuses = self._statuses(res)
+        res = self._open_once(side, size, ref_price)
+        try:
+            statuses = self._statuses(res)
+        except BrokerError as error:
+            if "does not exist" not in str(error):
+                raise
+            self._materialize(side, size, ref_price)
+            statuses = self._statuses(self._open_once(side, size, ref_price))
         filled = next((s["filled"] for s in statuses if "filled" in s), None)
         if not filled:
             raise BrokerError(f"entry not filled: {statuses}")
