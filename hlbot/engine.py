@@ -27,7 +27,8 @@ INTERVAL_MS = {
 class Engine:
     def __init__(self, cfg: Config, info: InfoClient, broker: Any, store: StateStore,
                  strategy: EmaAtrStrategy, guard: Guard, data_dir: str | Path,
-                 log: Callable[[str], None] = print) -> None:
+                 log: Callable[[str], None] = print,
+                 notify: Callable[[str], None] | None = None) -> None:
         self.cfg = cfg
         self.info = info
         self.broker = broker
@@ -36,6 +37,8 @@ class Engine:
         self.guard = guard
         self.data_dir = Path(data_dir)
         self.log = log
+        self.notify = notify or (lambda text: None)
+        self._alerted: str | None = None
         self.state = store.load(cfg.equity_usd)
         self.sz_decimals = broker.sz_decimals
         self.stopping = False
@@ -49,7 +52,22 @@ class Engine:
     def kill_file(self) -> Path:
         return self.data_dir / "KILL"
 
+    def _alert(self, blocked: str | None) -> None:
+        """Notify once per transition into a blocked state, not every poll."""
+        if blocked == self._alerted:
+            return
+        self._alerted = blocked
+        if blocked is None:
+            return
+        pos = self.state.position
+        held = f"{pos.side.value} {pos.size}" if pos else "flat"
+        self.notify(
+            f"hlbot {self.cfg.network}/{self.cfg.coin} {self.cfg.mode}: {blocked} | "
+            f"equity {self.state.equity:.2f} day_loss {self.guard.day_loss_pct(self.state):.2f}% "
+            f"position {held}")
+
     def write_status(self, blocked: str | None, mark: float | None, error: str | None = None) -> None:
+        self._alert(blocked)
         pos = self.state.position
         payload = {
             "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -299,7 +317,9 @@ class Engine:
                     self.log(outcome)
             except (ApiError, BrokerError) as error:
                 self.log(f"error: {error}")
-                self.write_status(None, None, str(error))
+                now = int(time.time() * 1000)
+                self.write_status(self.guard.blocked(self.state, now, self.kill_file.exists()),
+                                  None, str(error))
             if once:
                 return
             time.sleep(self.cfg.poll_seconds)

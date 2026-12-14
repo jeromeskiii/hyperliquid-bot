@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import tempfile
@@ -57,6 +58,33 @@ def state_from_dict(raw: dict) -> AccountState:
 class StateStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self._lock_fd: int | None = None
+
+    def lock(self) -> None:
+        """Hold an exclusive advisory lock on the state directory for this process.
+
+        Two runners on one state directory interleave writes and double orders.
+        The lock is on the directory, not the state file, so it survives the
+        atomic replace of state.json. It is released when the process exits.
+        """
+        if self._lock_fd is not None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path.parent / ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            os.close(fd)
+            raise RuntimeError(
+                f"state directory {self.path.parent} is locked by another hlbot") from error
+        self._lock_fd = fd
+
+    def unlock(self) -> None:
+        if self._lock_fd is None:
+            return
+        fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+        os.close(self._lock_fd)
+        self._lock_fd = None
 
     def load(self, starting_equity: float) -> AccountState:
         if not self.path.exists():

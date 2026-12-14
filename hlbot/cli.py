@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
+from .alert import notifier, notify, webhook_url
 from .api import ApiError, InfoClient
 from .backtest import MINUTES, Backtester, result_dict
 from .broker import LiveBroker, PaperBroker
@@ -244,6 +245,19 @@ def cmd_run(args) -> int:
     cfg = _cfg(args)
     data_dir = _data_dir(cfg, args.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
+    store = StateStore(data_dir / "state.json")
+    try:
+        store.lock()  # before any network: a duplicate run should cost nothing
+    except RuntimeError as error:
+        print(f"FAIL: {error}")
+        return 1
+    try:
+        return _run(cfg, args, data_dir, store)
+    finally:
+        store.unlock()
+
+
+def _run(cfg: Config, args, data_dir: Path, store: StateStore) -> int:
     info = InfoClient(cfg.base_url)
     try:
         sz_decimals = _sz_decimals(info, cfg)
@@ -269,13 +283,13 @@ def cmd_run(args) -> int:
         broker = None
         print(f"PAPER {cfg.network} data {cfg.coin} {cfg.interval}")
 
-    store = StateStore(data_dir / "state.json")
     state = store.load(cfg.equity_usd)
     if broker is None:
         broker = PaperBroker(cfg, sz_decimals, state)
     else:
         broker.attach(state)
-    engine = Engine(cfg, info, broker, store, EmaAtrStrategy(cfg), Guard(cfg), data_dir, log)
+    engine = Engine(cfg, info, broker, store, EmaAtrStrategy(cfg), Guard(cfg), data_dir, log,
+                    notifier(webhook_url(cfg)))
 
     def stop(signum, frame):
         del signum, frame
@@ -291,6 +305,7 @@ def cmd_run(args) -> int:
     finally:
         store.save(engine.state)
         info.close()
+        store.unlock()
     log("done")
     return 0
 
@@ -323,6 +338,44 @@ def cmd_resume(args) -> int:
     else:
         print("not halted")
     return 0
+
+
+def cmd_heartbeat(args) -> int:
+    """Exit non-zero and alert when the loop has gone quiet.
+
+    Meant for an external timer (launchd): a running bot refreshes status.json
+    every poll, a dead or wedged one does not. Re-alerts at most once per
+    ``max_age_seconds`` so an outage does not spam.
+    """
+    cfg = _cfg(args)
+    data_dir = _data_dir(cfg, args.data_dir)
+    status = data_dir / "status.json"
+    max_age = args.max_age_seconds or max(60, 3 * cfg.poll_seconds)
+    now = time.time()
+    try:
+        age = now - status.stat().st_mtime
+        problem = f"loop silent {age / 60:.1f} min (limit {max_age / 60:.1f})" if age > max_age else None
+    except FileNotFoundError:
+        age, problem = None, "no status.json"
+    if problem is None:
+        print(f"ok: status {age:.0f}s old")
+        return 0
+    marker = data_dir / ".heartbeat-alert"
+    try:
+        last = float(marker.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        last = 0.0
+    text = f"hlbot {cfg.network}/{cfg.coin} {cfg.mode}: {problem}"
+    if now - last >= max_age:
+        if notify(webhook_url(cfg), text):
+            try:
+                marker.write_text(f"{now}\n", encoding="utf-8")
+            except OSError:
+                pass
+        else:
+            print("warn: alert not delivered")
+    print(f"STALE: {problem} ({status})")
+    return 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -380,6 +433,13 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--data-dir")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("heartbeat", help="fail and alert when the loop has gone quiet")
+    common(p)
+    p.add_argument("--data-dir")
+    p.add_argument("--max-age-seconds", type=int, default=0,
+                   help="staleness limit (default max(60, 3 * poll_seconds))")
+    p.set_defaults(func=cmd_heartbeat)
 
     p = sub.add_parser("halt", help="block new entries")
     common(p)

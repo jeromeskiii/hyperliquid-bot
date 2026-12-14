@@ -57,13 +57,14 @@ def cfg(**kw):
     return Config(**base)
 
 
-def build(tmp_path, now_ts, side=Side.LONG, sz_decimals=2, **kw):
+def build(tmp_path, now_ts, side=Side.LONG, sz_decimals=2, notify=None, **kw):
     c = cfg(**kw)
     info = FakeInfo(now_ts - INTERVAL_MS["15m"])
     store = StateStore(tmp_path / "state.json")
     state = store.load(c.equity_usd)
     broker = PaperBroker(c, sz_decimals, state)
-    engine = Engine(c, info, broker, store, FakeStrategy(side), Guard(c), tmp_path, lambda m: None)
+    engine = Engine(c, info, broker, store, FakeStrategy(side), Guard(c), tmp_path,
+                    lambda m: None, notify)
     return engine, broker, info
 
 
@@ -88,6 +89,47 @@ def test_short_signal(tmp_path):
     engine, _, _ = build(tmp_path, now, side=Side.SHORT)
     assert engine.step(now) == "open:short"
     assert engine.state.position.side is Side.SHORT
+
+
+def test_day_guard_alerts_once_per_trip(tmp_path):
+    now = 1_800_000_000_000
+    sent: list[str] = []
+    engine, _, _ = build(tmp_path, now, notify=sent.append)
+    engine.state.day = utc_day(now)
+    engine.state.day_start_equity = 10_000
+    engine.state.equity = 9_000
+
+    assert engine.step(now) == "flat"
+    assert len(sent) == 1
+    assert "daily-loss-limit" in sent[0] and "BTC" in sent[0]
+    engine.step(now)  # same trip, still blocked
+    assert len(sent) == 1
+
+    engine.state.equity = 9_950  # back inside the limit
+    engine.step(now)
+    assert len(sent) == 1  # transition out is not an alert
+    engine.state.equity = 9_000
+    engine.step(now)
+    assert len(sent) == 2  # a fresh trip alerts again
+
+
+def test_position_mismatch_halt_alerts(tmp_path):
+    now = 1_800_000_000_000
+    sent: list[str] = []
+    engine, _, _ = build(tmp_path, now, notify=sent.append)
+    engine.state.halted_reason = "position mismatch: local long 1 vs exchange flat"
+
+    assert engine.step(now) == "flat"
+    assert len(sent) == 1 and "position mismatch" in sent[0]
+
+
+def test_engine_without_notifier_still_steps(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, _ = build(tmp_path, now)
+    engine.state.equity = 9_000
+    engine.state.day_start_equity = 10_000
+    engine.state.day = utc_day(now)
+    assert engine.step(now) == "flat"
 
 
 def test_kill_file_blocks_entry(tmp_path):
