@@ -113,13 +113,16 @@ def test_account_equity(patched):
     assert broker.account_equity() == 123.45
 
 
-def test_unified_equity_includes_spot_usdc(patched):
+def test_unified_equity_uses_spot_plus_unrealized(patched):
     class Info(FakeInfo):
         def user_abstraction(self, address): return "unifiedAccount"
         def spot_state(self, address): return {"balances": [{"coin": "USDC", "total": "24.77"}]}
+        def user_state(self, address):
+            return {"assetPositions": [{"position": {"coin": "SOL", "szi": "1", "unrealizedPnl": "0.5"}}],
+                    "marginSummary": {"accountValue": "10"}}
 
-    broker = LiveBroker(cfg(), Info(equity="10"), object(), "0xabc", 3)
-    assert broker.account_equity() == pytest.approx(34.77)
+    broker = LiveBroker(cfg(), Info(), object(), "0xabc", 3)
+    assert broker.account_equity() == pytest.approx(25.27)
 
 
 def test_isolated_equity_ignores_spot(patched):

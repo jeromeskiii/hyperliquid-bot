@@ -139,6 +139,22 @@ class Engine:
         except Exception:
             equity = self.state.equity
         pnl = equity - prior_equity
+        px, sz, fee = mark, pos.size, 0.0
+        # Prefer the exchange fill record: its closedPnl and fee are exact and
+        # not polluted by deposits or funding.
+        try:
+            fills = self.info.user_fills(self.broker.address)
+            closed = [f for f in fills
+                      if f.get("coin") == self.cfg.coin
+                      and int(f.get("time", 0)) >= pos.opened_ts
+                      and str(f.get("dir", "")).startswith("Close")]
+            if closed:
+                last = max(closed, key=lambda f: int(f["time"]))
+                px, sz = float(last["px"]), float(last["sz"])
+                fee = abs(float(last.get("fee", 0)))
+                pnl = float(last.get("closedPnl", 0)) - fee
+        except Exception:
+            pass
         self.state.equity = equity
         if pos.side is Side.LONG:
             reason = (ExitReason.STOP.value if mark <= pos.stop
@@ -148,7 +164,9 @@ class Engine:
             reason = (ExitReason.STOP.value if mark >= pos.stop
                       else ExitReason.TAKE_PROFIT.value if pos.take_profit and mark <= pos.take_profit
                       else "exchange")
-        self.state.fills.append(Fill(now_ms, pos.side, pos.size, mark, 0.0, reason, pnl))
+        self.state.trades += 1
+        self.state.fills.append(Fill(now_ms, pos.side, sz, px, fee, reason, pnl))
+        self.state.fees_paid += fee
         self.state.position = None
         self.broker.stop_oid = self.broker.tp_oid = None
         self._after_close(pnl, now_ms)

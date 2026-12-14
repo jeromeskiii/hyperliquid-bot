@@ -51,8 +51,15 @@ def _print_account(info: InfoClient, address: str) -> None:
     spot = info.spot_state(address)
     usdc = next((b for b in spot.get("balances", []) if b.get("coin") == "USDC"), None)
     orders = info.open_orders(address)
-    print(f"address {address}")
-    print(f"perp equity={summary.get('accountValue')} withdrawable={summary.get('withdrawable')}")
+    unified = info.user_abstraction(address) == "unifiedAccount"
+    equity = float(summary.get("accountValue") or 0)
+    if unified:
+        equity += float(usdc["total"]) if usdc else 0.0
+        print(f"address {address} (unified)")
+        print(f"equity (spot collateral)={equity:.4f} withdrawable={summary.get('withdrawable')}")
+    else:
+        print(f"address {address}")
+        print(f"perp equity={equity} withdrawable={summary.get('withdrawable')}")
     print(f"spot USDC={usdc['total'] if usdc else '0'}")
     print(f"open positions: {[(p['coin'], p['szi'], p.get('entryPx')) for p in positions] or 'none'}")
     print(f"open orders: {len(orders)}")

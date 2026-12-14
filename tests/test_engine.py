@@ -242,3 +242,37 @@ def test_funding_applied_on_a_new_candle(tmp_path):
                                Candle(new_ts, 100, 100, 100, 100)]
     engine.step(new_ts + INTERVAL_MS["15m"])
     assert engine.state.equity < before
+
+
+def test_exchange_close_uses_user_fill_pnl(tmp_path, monkeypatch):
+    from hlbot.broker import LiveBroker
+    from hlbot.models import Position
+
+    class Ex:
+        def __init__(self, *a, **k): pass
+        def update_leverage(self, *a, **k): pass
+
+    class Info(FakeInfo):
+        def user_abstraction(self, address): return "default"
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": "24.5"}}
+        def user_fills(self, address):
+            return [{"coin": "BTC", "time": 1_800_000_099_000, "dir": "Close Long",
+                     "px": "57.40", "sz": "1", "fee": "0.02", "closedPnl": "-0.05"}]
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    now = 1_800_000_100_000
+    c = cfg()
+    info = Info(now - INTERVAL_MS["15m"])
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    store = StateStore(tmp_path / "state.json")
+    engine = Engine(c, info, broker, store, FakeStrategy(), Guard(c), tmp_path, lambda m: None)
+    engine.state.equity = 24.77
+    engine.state.position = Position(Side.LONG, 1, 100.0, 99.0, 102.0, now - 60_000)
+    engine.step(now)
+    assert engine.state.position is None
+    assert engine.state.trades == 1
+    fill = engine.state.fills[-1]
+    assert fill.pnl == pytest.approx(-0.07)
+    assert fill.price == pytest.approx(57.40)
+    assert fill.reason == "exchange"

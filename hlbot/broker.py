@@ -129,13 +129,15 @@ class LiveBroker:
 
     def account_equity(self) -> float:
         raw = self.info.user_state(self.address)
-        equity = float(raw["marginSummary"]["accountValue"])
         if self.unified:
-            # A unified account draws perp margin from spot USDC; accountValue
-            # alone would read as zero and halt the bot.
+            # Unified collateral lives in spot; perp accountValue already
+            # includes it, so add only unrealized PnL. Spot USDC is the truth.
             spot = self.info.spot_state(self.address)
-            equity += sum(float(b["total"]) for b in spot.get("balances", []) if b.get("coin") == "USDC")
-        return equity
+            usdc = sum(float(b["total"]) for b in spot.get("balances", []) if b.get("coin") == "USDC")
+            unrealized = sum(float(p["position"].get("unrealizedPnl", 0))
+                             for p in raw.get("assetPositions", []))
+            return usdc + unrealized
+        return float(raw["marginSummary"]["accountValue"])
 
     def place_triggers(self, pos: Position) -> None:
         close_buy = pos.side is Side.SHORT

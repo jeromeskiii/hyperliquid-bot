@@ -135,5 +135,8 @@ class InfoClient:
     def extra_agents(self, address: str) -> list[dict[str, Any]]:
         return self._post({"type": "extraAgents", "user": address})
 
+    def user_fills(self, address: str) -> list[dict[str, Any]]:
+        return self._post({"type": "userFills", "user": address})
+
     def open_orders(self, address: str) -> list[dict[str, Any]]:
         return self._post({"type": "openOrders", "user": address})
