@@ -211,20 +211,34 @@ class LiveBroker:
                                          slippage=max(0.005, self.cfg.slippage_bps / 10_000))
 
     def _materialize(self, side: Side, size: float, ref_price: float) -> None:
-        """Rest and cancel a far limit so the unified account has a margin hold.
+        """Rest and cancel a far limit so collateral is held for perp once.
 
-        Until collateral has been held for perp once, a fresh process's first
-        aggressive order is rejected with "User or API Wallet ... does not
-        exist"; a resting order materializes the account. Best effort: the
-        caller retries regardless.
+        A fresh process's first aggressive order can be rejected with "User or
+        API Wallet ... does not exist"; after a resting limit has held
+        collateral, the identical call succeeds (observed live; cause not
+        confirmed). The sequence is verified and fails closed: if the limit
+        fills on arrival, or cannot be cancelled, no retry is attempted
+        because a second entry would silently double the position.
         """
         far = ref_price * (0.95 if side is Side.LONG else 1.05)
         res = self.exchange.order(self.cfg.coin, side is Side.LONG, size, round_price(far, self.sz_decimals),
                                   {"limit": {"tif": "Gtc"}})
-        for status in self._statuses(res):
-            oid = status.get("resting", {}).get("oid")
-            if oid:
-                self.exchange.cancel(self.cfg.coin, int(oid))
+        statuses = self._statuses(res)
+        if any("filled" in status for status in statuses):
+            raise BrokerError(f"materializing order filled before the retry: {statuses}")
+        resting = next((status["resting"] for status in statuses if "resting" in status), None)
+        if resting is None:
+            raise BrokerError(f"materializing order not resting: {statuses}")
+        oid = int(resting["oid"])
+        try:
+            cancel = self.exchange.cancel(self.cfg.coin, oid)
+        except Exception as error:
+            raise BrokerError(f"could not cancel materializing order {oid}: {error}") from error
+        cancelled = cancel.get("response", {}).get("data", {}).get("statuses") or []
+        if "success" not in cancelled:
+            still_open = {int(order["oid"]) for order in self.info.frontend_open_orders(self.address)}
+            detail = "still resting" if oid in still_open else "gone, likely filled"
+            raise BrokerError(f"materializing order {oid} not cancelled ({detail}): {cancel}")
 
     def open(self, side: Side, size: float, ts: int, ref_price: float) -> Fill:
         size = round_size(size, self.sz_decimals)
