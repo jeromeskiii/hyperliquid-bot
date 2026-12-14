@@ -55,6 +55,7 @@ class Config:
     use_isolated_margin: bool = True
     confirm_mainnet: bool = True
     close_on_exit: bool = False
+    alert_webhook: str = ""
 
     @property
     def base_url(self) -> str:
@@ -99,6 +100,8 @@ def validate(cfg: Config) -> Config:
     _check(0 <= cfg.maker_fee_bps <= 100, "maker_fee_bps must be in [0, 100]")
     _check(0 <= cfg.max_spread_bps <= 500, "max_spread_bps must be in [0, 500]")
     _check(cfg.poll_seconds >= 3, "poll_seconds must be >= 3")
+    _check(not cfg.alert_webhook or bool(re.fullmatch(r"https?://\S+", cfg.alert_webhook)),
+           "alert_webhook must be an http(s) URL or empty")
     return cfg
 
 

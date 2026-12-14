@@ -34,3 +34,7 @@ poll_seconds = 15
 use_isolated_margin = true
 confirm_mainnet = true       # live mainnet also needs --i-understand-live-risk
 close_on_exit = false        # market-close an open position on SIGINT/SIGTERM
+
+# Alerts (optional; HL_ALERT_WEBHOOK overrides). Guard trips and a stale
+# heartbeat POST {"text": ...} here. Empty disables.
+alert_webhook = ""
