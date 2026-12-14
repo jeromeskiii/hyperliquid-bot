@@ -6,23 +6,39 @@
     plutil -lint ~/Library/LaunchAgents/com.hlbot.plist
     launchctl load ~/Library/LaunchAgents/com.hlbot.plist
   On an external volume, load this job and the heartbeat job only after the
-  volume is mounted; run-hlbot.sh waits for the checkout and caffeinates, but
-  launchd cannot exec a script that is not on disk. Keep it on internal disk if
-  you can. Load the heartbeat template too, or nothing notices a silent loop.
+  volume is mounted; keep it on internal disk if you can. Load the heartbeat
+  template too, or nothing notices a silent loop.
+
+  Do not point ProgramArguments at run-hlbot.sh (or the .venv/bin/hlbot shim):
+  under TCC a launchd agent gets EPERM on /Volumes, and /bin/sh is the process
+  that hits it. The venv interpreter itself is allowed, so it is named directly
+  with -m and the checkout given as WorkingDirectory. That loses caffeinate;
+  run-hlbot.sh stays for terminal launches. The log paths must be off the
+  external volume too: launchd itself cannot create files under /Volumes, so
+  they point at __LOG_DIR__.
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.hlbot</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__PROJECT_DIR__/deploy/run-hlbot.sh</string>
+    <string>__PROJECT_DIR__/.venv/bin/python</string>
+    <string>-m</string>
+    <string>hlbot.cli</string>
+    <string>run</string>
+    <string>--key-file</string>
+    <string>keys/mainnet.key</string>
+    <string>--data-dir</string>
+    <string>data/live3</string>
+    <string>--i-understand-live-risk</string>
   </array>
+  <key>WorkingDirectory</key><string>__PROJECT_DIR__</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key>
   <dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
-  <key>StandardOutPath</key><string>__PROJECT_DIR__/data/hlbot.out.log</string>
-  <key>StandardErrorPath</key><string>__PROJECT_DIR__/data/hlbot.err.log</string>
+  <key>StandardOutPath</key><string>__LOG_DIR__/hlbot.out.log</string>
+  <key>StandardErrorPath</key><string>__LOG_DIR__/hlbot.err.log</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PYTHONUNBUFFERED</key><string>1</string>

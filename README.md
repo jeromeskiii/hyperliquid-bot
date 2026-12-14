@@ -183,7 +183,10 @@ need the lock.
 ### Alerts
 
 Set `alert_webhook` in the config (or `HL_ALERT_WEBHOOK`, which wins) to a
-webhook that accepts `POST {"text": "..."}`. The bot posts once per transition
+webhook that accepts `POST {"text": "..."}`. The body carries the text as
+`text`, `content` and `message` so Slack, Mattermost, Discord and ntfy-style
+endpoints render it; an `ntfy.sh` URL is POSTed plain text instead, because ntfy
+would otherwise publish the JSON verbatim. The bot posts once per transition
 into a blocked state: the daily loss limit, a cooldown after consecutive losses,
 a manual `KILL`, and every halt (position mismatch, equity exhausted). It does
 not post when the state clears.
@@ -200,6 +203,16 @@ day guard and the bot adopts the exchange position on the next start.
 A launchd template lives in `deploy/com.hlbot.plist.template`; `run-hlbot.sh`
 caffeinates the Mac and waits for the checkout to appear, so a volume that
 mounts late does not silently mean "no bot".
+
+Under launchd on an **external volume** two things differ from a terminal run,
+both handled by the templates: TCC refuses `/Volumes` to `/bin/sh`, so
+`run-hlbot.sh` and the `hlbot` shim fail with `Operation not permitted` and the
+plists name the venv interpreter with `-m hlbot.cli` instead (that interpreter is
+allowed; the wait-and-caffeinate wrapper is skipped, `KeepAlive` retries every
+30s instead); and launchd cannot create files under `/Volumes`, so the logs go
+to `~/Library/Logs/hlbot/`, not `data/`. An exFAT disk can also drop mid-run
+(`Device not configured`): the loop dies, the restarted process reconciles the
+exchange position, and the exchange-side stop keeps working while it is down.
 
 ## Safety model and limits
 

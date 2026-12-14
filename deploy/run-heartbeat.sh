@@ -3,4 +3,4 @@
 # has gone stale. Reads the same config as the bot (same data directory).
 set -eu
 cd "$(dirname "$0")/.."
-exec .venv/bin/hlbot heartbeat
+exec .venv/bin/hlbot heartbeat --data-dir data/live3

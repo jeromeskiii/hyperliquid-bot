@@ -4,7 +4,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from hlbot.alert import notify
+from hlbot.alert import _plain, notify
 from hlbot.config import Config, ConfigError, validate
 
 import pytest
@@ -38,7 +38,7 @@ def server():
 
 def test_notify_posts_text_both_keys(server):
     assert notify(server, "hello") is True
-    assert _Collector.bodies == [{"text": "hello", "content": "hello"}]
+    assert _Collector.bodies == [{"text": "hello", "content": "hello", "message": "hello"}]
 
 
 def test_notify_false_on_error_status(server):
@@ -52,6 +52,11 @@ def test_notify_false_without_url():
 
 def test_notify_false_when_unreachable():
     assert notify("http://127.0.0.1:1/none", "hello", timeout=1.0) is False
+
+
+def test_ntfy_gets_plain_text():
+    assert _plain("https://ntfy.sh/othrys-hlbot") is True
+    assert _plain("http://127.0.0.1:8080/hook") is False
 
 
 def test_alert_webhook_must_be_http():

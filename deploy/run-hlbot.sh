@@ -19,4 +19,4 @@ done
 mkdir -p data
 # -i idle sleep, -m disk sleep, -s only while on AC power: the loop dies with
 # the machine or the disk otherwise, taking its next poll with it.
-exec caffeinate -i -m -s .venv/bin/hlbot run --key-file keys/mainnet.key --i-understand-live-risk
+exec caffeinate -i -m -s .venv/bin/hlbot run --key-file keys/mainnet.key --data-dir data/live3 --i-understand-live-risk

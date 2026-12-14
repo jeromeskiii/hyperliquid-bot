@@ -8,17 +8,25 @@
     plutil -lint ~/Library/LaunchAgents/com.hlbot.heartbeat.plist
     launchctl load ~/Library/LaunchAgents/com.hlbot.heartbeat.plist
   Unload it together with com.hlbot, or it will page you about the pause.
+  The interpreter is named directly, not deploy/run-heartbeat.sh: on an external
+  volume /bin/sh is refused by TCC under launchd (see com.hlbot.plist.template).
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.hlbot.heartbeat</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__PROJECT_DIR__/deploy/run-heartbeat.sh</string>
+    <string>__PROJECT_DIR__/.venv/bin/python</string>
+    <string>-m</string>
+    <string>hlbot.cli</string>
+    <string>heartbeat</string>
+    <string>--data-dir</string>
+    <string>data/live3</string>
   </array>
+  <key>WorkingDirectory</key><string>__PROJECT_DIR__</string>
   <key>StartInterval</key><integer>300</integer>
   <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>__PROJECT_DIR__/data/heartbeat.log</string>
-  <key>StandardErrorPath</key><string>__PROJECT_DIR__/data/heartbeat.err.log</string>
+  <key>StandardOutPath</key><string>__LOG_DIR__/heartbeat.log</string>
+  <key>StandardErrorPath</key><string>__LOG_DIR__/heartbeat.err.log</string>
 </dict>
 </plist>
