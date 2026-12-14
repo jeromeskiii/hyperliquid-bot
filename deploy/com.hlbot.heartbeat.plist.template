@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Heartbeat companion to com.hlbot.plist. Runs `hlbot heartbeat` every five
+  minutes; a silence past ~5 minutes exits 2 and posts to alert_webhook.
+  Replace __PROJECT_DIR__, then:
+    cp deploy/com.hlbot.heartbeat.plist.template ~/Library/LaunchAgents/com.hlbot.heartbeat.plist
+    plutil -lint ~/Library/LaunchAgents/com.hlbot.heartbeat.plist
+    launchctl load ~/Library/LaunchAgents/com.hlbot.heartbeat.plist
+  Unload it together with com.hlbot, or it will page you about the pause.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.hlbot.heartbeat</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PROJECT_DIR__/deploy/run-heartbeat.sh</string>
+  </array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>__PROJECT_DIR__/data/heartbeat.log</string>
+  <key>StandardErrorPath</key><string>__PROJECT_DIR__/data/heartbeat.err.log</string>
+</dict>
+</plist>

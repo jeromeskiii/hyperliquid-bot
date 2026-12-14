@@ -5,7 +5,10 @@
     cp deploy/com.hlbot.plist.template ~/Library/LaunchAgents/com.hlbot.plist
     plutil -lint ~/Library/LaunchAgents/com.hlbot.plist
     launchctl load ~/Library/LaunchAgents/com.hlbot.plist
-  Keep the checkout on an internal disk; external volumes may unmount.
+  On an external volume, load this job and the heartbeat job only after the
+  volume is mounted; run-hlbot.sh waits for the checkout and caffeinates, but
+  launchd cannot exec a script that is not on disk. Keep it on internal disk if
+  you can. Load the heartbeat template too, or nothing notices a silent loop.
 -->
 <plist version="1.0">
 <dict>
