@@ -54,9 +54,11 @@ def _print_account(info: InfoClient, address: str) -> None:
     unified = info.user_abstraction(address) == "unifiedAccount"
     equity = float(summary.get("accountValue") or 0)
     if unified:
-        equity += float(usdc["total"]) if usdc else 0.0
+        unrealized = sum(float(p.get("unrealizedPnl", 0)) for p in positions)
+        equity = (float(usdc["total"]) if usdc else 0.0) + unrealized
         print(f"address {address} (unified)")
-        print(f"equity (spot collateral)={equity:.4f} withdrawable={summary.get('withdrawable')}")
+        print(f"equity (spot collateral {usdc['total'] if usdc else '0'} + unrealized)"
+              f"={equity:.4f} withdrawable={summary.get('withdrawable')}")
     else:
         print(f"address {address}")
         print(f"perp equity={equity} withdrawable={summary.get('withdrawable')}")
