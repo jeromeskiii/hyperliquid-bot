@@ -112,13 +112,22 @@ class Engine:
         ex_side = Side.LONG if float(ex["szi"]) > 0 else Side.SHORT
         if local is None:
             self.state.position = Position(ex_side, ex_size, float(ex["entryPx"]), 0.0, None, 0)
+            found = self.broker.recover_triggers(self.state.position)
+            if found:
+                self.log(f"recovered exchange triggers ({found}) for adopted position")
+            else:
+                self.log("warn: adopted position has no exchange stop/take-profit resting")
             self.log(f"adopted exchange position {ex_side.value} {ex_size} @ {ex['entryPx']}")
         elif local.side is not ex_side or abs(local.size - ex_size) > 10**-self.sz_decimals:
             self.state.halted_reason = (
                 f"position mismatch: local {local.side.value} {local.size} vs exchange {ex_side.value} {ex_size}")
             self.log(f"HALT: {self.state.halted_reason}")
         else:
-            self.log("exchange position matches state")
+            found = self.broker.recover_triggers(local)
+            if found:
+                self.log(f"recovered exchange triggers ({found}); exchange position matches state")
+            else:
+                self.log("exchange position matches state; warn: no exchange triggers found")
         self.store.save(self.state)
 
     def _check_live_closed(self, now_ms: int, mark: float, prior_equity: float) -> bool:

@@ -140,3 +140,7 @@ class InfoClient:
 
     def open_orders(self, address: str) -> list[dict[str, Any]]:
         return self._post({"type": "openOrders", "user": address})
+
+    def frontend_open_orders(self, address: str) -> list[dict[str, Any]]:
+        """Open orders with trigger metadata (``isTrigger``, ``triggerPx``)."""
+        return self._post({"type": "frontendOpenOrders", "user": address})
