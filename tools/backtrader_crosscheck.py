@@ -112,6 +112,7 @@ class HlbotPort(bt.Strategy):
         self.pending = False
         self.stop_dist = 0.0
         self.entry_size = 0.0
+        self.entry_side = 0
         self.realized = None  # hlbot guards and sizes on realized cash, not mark
         self.bracket: list = []
         self.execs: list[tuple[int, str, int]] = []
@@ -183,7 +184,7 @@ class HlbotPort(bt.Strategy):
 
     def _place_triggers(self, entry: float) -> None:
         """Anchor stop/TP to the fill, exactly as the engine does."""
-        side = 1 if self.position.size > 0 else -1
+        side = self.entry_side
         stop = entry - self.stop_dist if side > 0 else entry + self.stop_dist
         stop_order = self.sell(size=self.entry_size, exectype=bt.Order.Stop, price=stop) if side > 0 else \
             self.buy(size=self.entry_size, exectype=bt.Order.Stop, price=stop)
@@ -241,10 +242,13 @@ class HlbotPort(bt.Strategy):
             return
         size, stop_distance = sized
         self.stop_dist = stop_distance
+        self.entry_side = side
         self.entry_size = size
         self.pending = True
         self.submitted += 1
-        self.bracket = [self.buy(size=size, exectype=bt.Order.Market)]
+        entry = (self.buy(size=size, exectype=bt.Order.Market) if side > 0
+                 else self.sell(size=size, exectype=bt.Order.Market))
+        self.bracket = [entry]
 
     def stop(self):
         self.equity_curve.append(self.broker.getvalue())
