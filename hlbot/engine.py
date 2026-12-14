@@ -37,7 +37,7 @@ class Engine:
         self.data_dir = Path(data_dir)
         self.log = log
         self.state = store.load(cfg.equity_usd)
-        self.sz_decimals = 0
+        self.sz_decimals = broker.sz_decimals
         self.stopping = False
         # Both brokers keep the same state object the engine persists.
         broker.state = self.state
@@ -197,6 +197,7 @@ class Engine:
             except Exception as error:
                 self.write_status(blocked, mark, f"equity read: {error}")
                 return "equity-error"
+            blocked = self.guard.blocked(self.state, now_ms, manual)
             if self._check_live_closed(now_ms, mark, prior_equity):
                 blocked = self.guard.blocked(self.state, now_ms, manual)
                 self.write_status(blocked, mark)
