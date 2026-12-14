@@ -139,6 +139,44 @@ class LiveBroker:
             return usdc + unrealized
         return float(raw["marginSummary"]["accountValue"])
 
+    def recover_triggers(self, pos: Position) -> int:
+        """Re-learn the resting exchange stop/TP after a restart.
+
+        ``stop_oid``/``tp_oid`` live only in memory, so a restarted process that
+        adopts or re-matches a position would otherwise market-close later and
+        leave the exchange triggers resting. Match the position's own
+        reduce-only trigger orders and classify by which side of entry they sit
+        on. Returns how many triggers were found (0 = position unprotected).
+        """
+        try:
+            orders = self.info.frontend_open_orders(self.address)
+        except Exception:
+            return 0
+        entry = pos.entry
+        found = 0
+        for order in orders:
+            if order.get("coin") != self.cfg.coin or not order.get("isTrigger", True):
+                continue
+            if order.get("reduceOnly") is False:
+                continue
+            try:
+                oid = int(order["oid"])
+                px = float(order.get("triggerPx") or order.get("limitPx") or 0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if px <= 0:
+                continue
+            # Long: stop sits below entry, TP above. Short: mirrored.
+            below = px <= entry
+            if below == (pos.side is Side.LONG):
+                pos.stop = px
+                self.stop_oid = oid
+            else:
+                pos.take_profit = px
+                self.tp_oid = oid
+            found += 1
+        return found
+
     def place_triggers(self, pos: Position) -> None:
         close_buy = pos.side is Side.SHORT
         stop_px = round_price(pos.stop, self.sz_decimals)

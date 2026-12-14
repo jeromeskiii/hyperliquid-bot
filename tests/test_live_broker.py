@@ -39,13 +39,17 @@ class FakeExchange:
 
 
 class FakeInfo:
-    def __init__(self, positions=None, equity="10000"):
+    def __init__(self, positions=None, equity="10000", triggers=None):
         self.positions = positions or []
         self.equity = equity
+        self.triggers = triggers or []
 
     def user_state(self, address):
         return {"assetPositions": self.positions,
                 "marginSummary": {"accountValue": self.equity}}
+
+    def frontend_open_orders(self, address):
+        return self.triggers
 
 
 @pytest.fixture
@@ -132,3 +136,75 @@ def test_isolated_equity_ignores_spot(patched):
 
     broker = LiveBroker(cfg(), Info(equity="10"), object(), "0xabc", 3)
     assert broker.account_equity() == pytest.approx(10)
+
+
+def test_recover_triggers_classifies_long_stop_and_tp(patched):
+    triggers = [
+        {"coin": "BTC", "oid": 11, "isTrigger": True, "reduceOnly": True, "triggerPx": "99.0"},
+        {"coin": "BTC", "oid": 12, "isTrigger": True, "reduceOnly": True, "triggerPx": "102.0"},
+        {"coin": "ETH", "oid": 13, "isTrigger": True, "reduceOnly": True, "triggerPx": "1.0"},
+        {"coin": "BTC", "oid": 14, "isTrigger": False, "reduceOnly": True, "triggerPx": "100.0"},
+    ]
+    broker = LiveBroker(cfg(), FakeInfo(triggers=triggers), object(), "0xabc", 3)
+    pos = Position(Side.LONG, 1.0, 100.5, 0.0, None, 0)
+    assert broker.recover_triggers(pos) == 2
+    assert (broker.stop_oid, broker.tp_oid) == (11, 12)
+    assert (pos.stop, pos.take_profit) == (99.0, 102.0)
+
+
+def test_recover_triggers_mirrors_for_short(patched):
+    triggers = [
+        {"coin": "BTC", "oid": 21, "isTrigger": True, "reduceOnly": True, "triggerPx": "101.0"},
+        {"coin": "BTC", "oid": 22, "isTrigger": True, "reduceOnly": True, "triggerPx": "98.0"},
+    ]
+    broker = LiveBroker(cfg(), FakeInfo(triggers=triggers), object(), "0xabc", 3)
+    pos = Position(Side.SHORT, 1.0, 100.0, 0.0, None, 0)
+    assert broker.recover_triggers(pos) == 2
+    assert (broker.stop_oid, broker.tp_oid) == (21, 22)
+    assert (pos.stop, pos.take_profit) == (101.0, 98.0)
+
+
+def test_recover_triggers_survives_info_failure(patched):
+    class Info(FakeInfo):
+        def frontend_open_orders(self, address): raise RuntimeError("down")
+
+    broker = LiveBroker(cfg(), Info(), object(), "0xabc", 3)
+    assert broker.recover_triggers(Position(Side.LONG, 1.0, 100.0, 0.0, None, 0)) == 0
+
+
+def test_adopted_position_triggers_are_cancelled_on_later_close(patched):
+    positions = [{"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}}]
+    triggers = [
+        {"coin": "BTC", "oid": 31, "isTrigger": True, "reduceOnly": True, "triggerPx": "99.0"},
+    ]
+    broker = LiveBroker(cfg(), FakeInfo(positions, triggers=triggers), object(), "0xabc", 3)
+    state = AccountState(equity=10_000, day_start_equity=10_000)
+    broker.attach(state)
+    state.position = Position(Side.LONG, 1.0, 100.0, 0.0, None, 0)
+    assert broker.recover_triggers(state.position) == 1
+    broker.close(2, 101.0, "signal")
+    assert 31 in broker.exchange.cancelled
+
+
+def test_engine_adoption_recovers_resting_triggers(patched, tmp_path):
+    from hlbot.engine import Engine
+    from hlbot.risk import Guard
+    from hlbot.state import StateStore
+
+    positions = [{"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}}]
+    triggers = [
+        {"coin": "BTC", "oid": 41, "isTrigger": True, "reduceOnly": True, "triggerPx": "99.0"},
+        {"coin": "BTC", "oid": 42, "isTrigger": True, "reduceOnly": True, "triggerPx": "102.0"},
+    ]
+    c = cfg()
+    info = FakeInfo(positions, triggers=triggers)
+    broker = LiveBroker(c, info, object(), "0xabc", 3)
+    store = StateStore(tmp_path / "state.json")
+    logs = []
+    engine = Engine(c, info, broker, store, None, Guard(c), tmp_path, logs.append)
+    engine.reconcile_start()
+    assert engine.state.halted_reason is None
+    assert engine.state.position is not None
+    assert engine.state.position.stop == 99.0
+    assert (broker.stop_oid, broker.tp_oid) == (41, 42)
+    assert any("recovered exchange triggers" in line for line in logs)
