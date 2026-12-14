@@ -40,6 +40,53 @@ def test_example_config_is_valid():
     assert cfg.network == "mainnet"
 
 
+def test_doctor_live_exit_code_tracks_signer_acceptance(tmp_path, monkeypatch):
+    from eth_account import Account
+
+    from hlbot.api import Asset
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["init"]) == 0
+    (tmp_path / "config.toml").write_text(
+        (tmp_path / "config.toml").read_text().replace('mode = "paper"', 'mode = "live"'))
+    key = Account.create().key.hex()
+    monkeypatch.setenv("HL_PRIVATE_KEY", key)
+    owner = "0x" + "1" * 40  # distinct account, so the API-wallet probe runs
+
+    class Info:
+        def __init__(self, base_url): pass
+        def close(self): pass
+        def meta(self): return {"BTC": Asset("BTC", 5, 50)}
+        def mid(self, coin): return 100.0
+        def spread_bps(self, coin): return 1.0
+        def extra_agents(self, address): return []
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": "0", "withdrawable": "0"}}
+        def spot_state(self, address): return {"balances": []}
+        def open_orders(self, address): return []
+        def user_abstraction(self, address): return "default"
+
+    attempts = []
+
+    class Exchange:
+        def __init__(self, wallet, base_url=None, account_address=None):
+            self.address = account_address
+        def update_leverage(self, lev, coin, is_cross):
+            attempts.append(account_address := self.address)
+            if monkeypatch.attr_holder.get("reject"):
+                return {"status": "err", "response": "not approved"}
+            return {"status": "ok"}
+
+    monkeypatch.attr_holder = {}
+    monkeypatch.setattr("hlbot.cli.InfoClient", Info)
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Exchange)
+    argv = ["doctor", "--live", "--address", owner]
+    assert main(argv) == 0
+    assert attempts == [owner]
+    monkeypatch.attr_holder["reject"] = True
+    assert main(argv) == 1
+
+
 def test_transfer_calls_sdk(tmp_path, monkeypatch):
     from eth_account import Account
 
