@@ -142,7 +142,7 @@ def cmd_doctor(args) -> int:
                     except Exception as error:
                         print(f"FAIL: {derived} is not accepted for {address}: {error}; "
                               f"approve it in the Hyperliquid app (More -> API) or use the owner key")
-                    failed = True
+                        failed = True
             address = address or derived
     else:
         print("paper mode: no key needed; pass --live to check credentials too")
