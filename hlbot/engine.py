@@ -165,6 +165,7 @@ class Engine:
                       else ExitReason.TAKE_PROFIT.value if pos.take_profit and mark <= pos.take_profit
                       else "exchange")
         self.state.trades += 1
+        self.state.realized_pnl += pnl
         self.state.fills.append(Fill(now_ms, pos.side, sz, px, fee, reason, pnl))
         self.state.fees_paid += fee
         self.state.position = None
