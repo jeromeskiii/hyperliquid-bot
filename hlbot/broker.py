@@ -165,8 +165,8 @@ class LiveBroker:
 
         Local state alone cannot carry the guards across a restart into a fresh
         state directory: it understates the day's loss and forgets the streak.
-        Take the day's opening equity from the portfolio history's first sample
-        inside the UTC day (the hourly bucket reaches back a day, so midnight is
+        Take the day's opening equity from the portfolio history's last sample
+        before UTC midnight (the hourly bucket reaches back a day, so it is
         always in it) and count the trailing run of losing closes, so a restart
         resumes where the account actually is.
         """
@@ -182,11 +182,17 @@ class LiveBroker:
             values = bucket.get("accountValueHistory") or []
             if not values:
                 continue
-            pnls = dict(bucket.get("pnlHistory") or [])
-            same_day = [v for v in values if int(v[0]) >= midnight]
-            if same_day:
-                day_open = float(same_day[0][1])
-            else:  # only samples from before midnight: back out the window PnL
+            before = [v for v in values if int(v[0]) <= midnight]
+            after = [v for v in values if int(v[0]) > midnight]
+            if before:
+                # The last sample of yesterday. It ignores what the price did
+                # between that hour and midnight, which errs towards blocking
+                # early rather than late.
+                day_open = float(max(before, key=lambda v: int(v[0]))[1])
+            elif after:
+                day_open = float(min(after, key=lambda v: int(v[0]))[1])
+            else:  # a bucket entirely before midnight: back out the window PnL
+                pnls = dict(bucket.get("pnlHistory") or [])
                 day_open = float(values[-1][1]) - float(pnls.get(values[-1][0], 0) or 0)
         if day_open is None or day_open <= 0:
             return None

@@ -408,14 +408,16 @@ def test_restart_reanchors_day_guard_and_loss_streak(tmp_path, monkeypatch):
         def order(self, *a, **k): pass
 
     now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
 
     class Info(FakeInfo):
         def user_state(self, address):
             return {"assetPositions": [], "marginSummary": {"accountValue": "100"}}
 
         def portfolio(self, address):
-            return [["day", {"accountValueHistory": [[1, "125.0"], [2, "100.0"]],
-                             "pnlHistory": [[1, "0.0"], [2, "-25.0"]]}]]
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "125.0"],
+                                                     [now, "100.0"]],
+                             "pnlHistory": [[midnight - 3_600_000, "0.0"], [now, "-25.0"]]}]]
 
         def user_fills(self, address):
             return [{"time": now - 60_000, "dir": "Close Long", "closedPnl": "-3.0"},

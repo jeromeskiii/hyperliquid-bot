@@ -398,9 +398,9 @@ def test_guard_baseline_reads_day_open_and_trailing_losses(patched):
 
     class Info(FakeInfo):
         def portfolio(self, address):
-            # an earlier day must be ignored, the first sample of today wins
-            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "99.0"],
-                                                     [midnight + 60_000, "24.0"],
+            # yesterday's last sample is the day's opening value
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "24.0"],
+                                                     [midnight + 60_000, "23.1"],
                                                      [now, "22.0"]],
                              "pnlHistory": [[midnight + 60_000, "0.0"], [now, "-2.0"]]}]]
 
@@ -416,12 +416,25 @@ def test_guard_baseline_reads_day_open_and_trailing_losses(patched):
     broker = LiveBroker(cfg(), Info(), object(), "0xabc", 3)
     baseline = broker.guard_baseline(now)
     assert baseline is not None
-    assert baseline["day_open"] == pytest.approx(24.0)
+    assert baseline["day_open"] == pytest.approx(24.0)  # not 23.1, nor 22.0
     assert baseline["trailing_losses"] == 2
     assert baseline["last_loss_ms"] == 5
 
 
-def test_guard_baseline_backs_out_pnl_without_a_today_sample(patched):
+def test_guard_baseline_before_any_sample_uses_the_first_after_midnight(patched):
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+
+    class Info(FakeInfo):
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight + 60_000, "24.0"]]}]]
+
+    baseline = LiveBroker(cfg(), Info(), object(), "0xabc", 3).guard_baseline(now)
+    assert baseline is not None
+    assert baseline["day_open"] == pytest.approx(24.0)
+
+
+def test_guard_baseline_uses_the_last_sample_of_yesterday(patched):
     now = 1_800_000_000_000
 
     class Info(FakeInfo):
@@ -431,7 +444,7 @@ def test_guard_baseline_backs_out_pnl_without_a_today_sample(patched):
 
     baseline = LiveBroker(cfg(), Info(), object(), "0xabc", 3).guard_baseline(now)
     assert baseline is not None
-    assert baseline["day_open"] == pytest.approx(25.25)
+    assert baseline["day_open"] == pytest.approx(24.0)
 
 
 def test_guard_baseline_survives_a_missing_portfolio(patched):
