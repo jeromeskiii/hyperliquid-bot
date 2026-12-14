@@ -138,6 +138,34 @@ def test_isolated_equity_ignores_spot(patched):
     assert broker.account_equity() == pytest.approx(10)
 
 
+def test_open_materializes_account_then_retries(patched):
+    class WalletRace(FakeExchange):
+        def __init__(self, *a, **k):
+            super().__init__()
+            self.market_opens = 0
+
+        def market_open(self, *a, **k):
+            self.market_opens += 1
+            if self.market_opens == 1:
+                return {"status": "err", "response": "User or API Wallet 0xabc does not exist."}
+            return super().market_open(*a, **k)
+
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    broker.exchange = WalletRace()
+    fill = broker.open(Side.LONG, 0.2, 1, 100.0)
+    assert fill.size == 0.2
+    assert broker.exchange.market_opens == 2
+    assert [o[0] for o in broker.exchange.orders] == ["trigger", "open"]
+    assert len(broker.exchange.cancelled) == 1  # the materializing order
+
+
+def test_open_skips_materialization_when_first_try_fills(patched):
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    broker.open(Side.LONG, 0.2, 1, 100.0)
+    assert [o[0] for o in broker.exchange.orders] == ["open"]
+    assert broker.exchange.cancelled == []
+
+
 def test_recover_triggers_classifies_long_stop_and_tp(patched):
     triggers = [
         {"coin": "BTC", "oid": 11, "isTrigger": True, "reduceOnly": True, "triggerPx": "99.0"},
