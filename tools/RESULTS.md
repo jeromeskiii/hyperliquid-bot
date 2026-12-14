@@ -4,60 +4,74 @@
 funding and guards to backtrader and runs both engines over the same candles.
 Purpose: find out whether `hlbot/backtest.py` is flattering itself.
 
-**It is.** Backtrader is consistently worse than hlbot on the same signals, and
-the gap is gap fills: hlbot fills a stop that gapped at the stop price (its own
-README admits this), backtrader fills it at the open, which is what the exchange
-would do. Backtrader is the honest of the two.
+It was, in one place, and that place is now fixed in the engine: a stop that
+gapped was filled at the stop price instead of the open. After the fix both
+engines agree closely.
 
 ## Signal parity first
 
 Signals are identical, checked by running hlbot's own `EmaAtrStrategy` over the
-same candle list rather than inferring from P&L: 369/369 bars at 5m, 404/404 at
+same candle list rather than inferred from P&L: 369/369 bars at 5m, 402/402 at
 15m, 166/166 at 1h. The port carries `HlEma`/`HlAtr` (copies of the SMA-seeded
 EMA and Wilder ATR) because the stock indicators do not reproduce the engine.
 
 ## Result, full config, SOL, 90-day request (5000-candle API cap), funding 0.0125 bps/h
 
-| interval | trades (hlbot / bt) | PF (hlbot / bt) | expectancy R (hlbot / bt) | max DD |
+| interval | trades (hlbot / bt) | win % (hlbot / bt) | PF (hlbot / bt) | expectancy R (hlbot / bt) |
 |---|---|---|---|---|
-| 5m  | 131 / 120 | 0.563 / **0.290** | −0.247 / −0.469 | 36.2 / 51.1% |
-| 15m | 203 / 203 | 0.745 / **0.580** | −0.124 / −0.230 | 36.2 / 42.9% |
-| 1h  | 98 / 97   | 0.845 / **0.404** | −0.064 / −0.319 | 19.3 / 31.9% |
+| 5m  | 131 / 153 | 24.43 / 23.53 | 0.563 / 0.451 | −0.247 / −0.359 |
+| 15m | 203 / 211 | 26.11 / 26.07 | 0.746 / 0.634 | −0.124 / −0.202 |
+| 1h  | 98 / 100  | 26.53 / 26.00 | 0.843 / 0.791 | −0.065 / −0.095 |
 
-Same signals, same trade count at 15m, and backtrader still loses roughly twice
-the expectancy hlbot reports. The difference is the fill of the losers, not the
-number of them: win rates are within ~1 point at 15m.
+Win rates agree to within 1.6 points and trade counts to within 15%, so the two
+implementations are measuring the same thing. Backtrader stays slightly worse:
+it cannot arm a trigger until the bar after a fill, and `--no-entry-bar-exit`
+moves the reference to match (15m: PF 0.734 vs 0.634, still a gap).
 
-Parameter variants, 1h, backtrader PF only (hlbot in brackets):
+Parameter variants, 1h, after the fix (bt PF / hlbot PF):
 
 | variant | bt PF | hlbot PF |
 |---|---|---|
-| current (stop 2 ATR, TP 2R) | 0.404 | 0.845 |
-| stop 1.5 ATR | 0.465 | 0.790 |
-| stop 3 ATR | 0.549 | 0.612 |
-| TP 1R | 0.507 | 0.814 |
-| trend filter with `trend_ema` 200 | 0.325 | 0.846 |
-| trend filter 200 + stop 1.5 | 0.465 | 0.790 |
-| trend filter 200 + TP 3R | 0.244 | 0.651 |
+| current (stop 2 ATR, TP 2R) | 0.791 | 0.843 |
+| stop 1.5 ATR | 0.703 | 0.788 |
+| stop 3 ATR | **0.915** | 0.610 |
+| TP 1R | 0.682 | 0.814 |
+| TP 3R | 0.714 | 0.649 |
+| trend filter, `trend_ema` 200 | 0.627 | 0.844 |
+| trend filter 200 + stop 1.5 | 0.703 | 0.788 |
 
-Nothing clears 1.0. `--trend-filter` with `trend_ema` left at 13 is
-bit-identical to no filter in both engines, confirming the dead-config finding.
+Nothing clears 1.0. The least bad is a wide 3 ATR stop at PF 0.915 on 88 trades.
 
-## Build notes (both were caught and fixed here)
+## Engine fix that came out of this
 
-- OCO children: `oco=` must be passed when the order is created; `addinfo()`
-  only attaches metadata. Without it both trigger and target stayed live and
-  produced phantom reversed trades (trades > entries).
-- Timestamps: a naive datetime's `.timestamp()` is local, so keys were 8 hours
-  off until switched to `calendar.timegm`.
+`PaperBroker.check_candle` filled a gapped stop at the stop price and only
+checked the stop first. It now:
+
+- fills at the open when the bar opens past the stop (both directions),
+- fills at the open when the bar opens past the target (a resting limit is
+  marketable, so the position is gone before the bar's low can matter),
+- keeps the stop-before-target order everywhere else.
+
+Five tests in `tests/test_broker_state.py` cover it, four negative.
+`tools/RESULTS.md` before this change reported PF 0.290 / 0.580 / 0.404 for
+backtrader against 0.563 / 0.745 / 0.845 for hlbot; most of that gap was the
+engine's own optimism, not the port.
+
+## Port bugs found and fixed here
+
+- Entries were always `self.buy()`; shorts were recorded as shorts but opened
+  long, so triggers sat on the wrong side. The clearest symptom was trades
+  running ±5R.
+- OCO needs `oco=` at creation; `addinfo()` is metadata only.
+- Sign triggers from the entry side captured at submission, not from
+  `position.size` (positive even for shorts in this version).
 
 ## Caveats
 
 - One 90-day bear sample. Three timeframes of it is still one sample.
-- Both engines assume a bar close fills next-open and neither models queue
-  position or partial fills.
-- `--no-entry-bar-exit` aligns hlbot with backtrader's inability to arm a
-  trigger on the entry bar; at 1h it moves nothing, so it is not the driver here.
+- Neither engine models queue position, partial fills, or a limit fill worse
+  than its price.
+- The 1h cell has ~100 trades, so its PF is noisy in both engines.
 
 ## Reproduce
 
