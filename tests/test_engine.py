@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from hlbot.config import Config
@@ -55,12 +57,12 @@ def cfg(**kw):
     return Config(**base)
 
 
-def build(tmp_path, now_ts, side=Side.LONG, **kw):
+def build(tmp_path, now_ts, side=Side.LONG, sz_decimals=2, **kw):
     c = cfg(**kw)
     info = FakeInfo(now_ts - INTERVAL_MS["15m"])
     store = StateStore(tmp_path / "state.json")
     state = store.load(c.equity_usd)
-    broker = PaperBroker(c, 2, state)
+    broker = PaperBroker(c, sz_decimals, state)
     engine = Engine(c, info, broker, store, FakeStrategy(side), Guard(c), tmp_path, lambda m: None)
     return engine, broker, info
 
@@ -114,6 +116,56 @@ def test_day_guard_blocks_entry(tmp_path):
     assert engine.state.position is None
 
 
+@pytest.mark.parametrize(("equity", "expected", "blocked"), [
+    ("9000", "flat", "daily-loss-limit"),
+    ("9900", "open:long", None),
+])
+def test_live_day_guard_uses_refreshed_exchange_equity(tmp_path, monkeypatch,
+                                                       equity, expected, blocked):
+    from hlbot.broker import LiveBroker
+
+    class Exchange:
+        def __init__(self, *args, **kwargs): pass
+        def update_leverage(self, *args, **kwargs): pass
+        def market_open(self, coin, is_buy, size, price, slippage):
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": str(size), "avgPx": str(price)}}]}}}
+        def order(self, coin, is_buy, size, price, order_type, reduce_only=False):
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"resting": {"oid": 1}}]}}}
+
+    class Info(FakeInfo):
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": equity}}
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Exchange)
+    now = 1_800_000_000_000
+    c = cfg(daily_loss_limit_pct=3)
+    info = Info(now - INTERVAL_MS["15m"])
+    broker = LiveBroker(c, info, object(), "synthetic-address", 5)
+    engine = Engine(c, info, broker, StateStore(tmp_path / "state.json"),
+                    FakeStrategy(), Guard(c), tmp_path, lambda message: None)
+    engine.state.day = utc_day(now)
+    engine.state.day_start_equity = 10_000
+
+    assert engine.step(now) == expected
+    assert engine.state.equity == float(equity) - (
+        engine.state.position.entry_fee if engine.state.position else 0
+    )
+    assert (engine.state.position is None) == (blocked is not None)
+    assert json.loads((tmp_path / "status.json").read_text())["blocked"] == blocked
+
+
+def test_engine_uses_broker_size_precision_for_fractional_entry(tmp_path):
+    now = 1_800_000_000_000
+    engine, broker, _ = build(tmp_path, now, sz_decimals=5, equity_usd=100)
+
+    assert engine.step(now) == "open:long"
+    assert engine.sz_decimals == broker.sz_decimals == 5
+    assert engine.state.position is not None
+    assert engine.state.position.size == 0.5
+
+
 def test_stop_exit(tmp_path):
     now = 1_800_000_000_000
     engine, broker, info = build(tmp_path, now)
@@ -158,6 +210,33 @@ def test_live_first_start_adopts_account_equity(tmp_path, monkeypatch):
     engine.reconcile_start()
     assert engine.state.equity == 543.21
     assert engine.state.day_start_equity == 543.21
+
+
+def test_live_reconcile_uses_exchange_size_precision(tmp_path, monkeypatch):
+    from hlbot.broker import LiveBroker
+    from hlbot.models import Position
+
+    class Ex:
+        def __init__(self, *args, **kwargs): pass
+        def update_leverage(self, *args, **kwargs): pass
+
+    class Info(FakeInfo):
+        def user_state(self, address):
+            return {"assetPositions": [{"position": {"coin": "BTC", "szi": "0.10002",
+                                                      "entryPx": "100"}}],
+                    "marginSummary": {"accountValue": "1000"}}
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    c = cfg()
+    info = Info(1_800_000_000_000)
+    broker = LiveBroker(c, info, object(), "synthetic-address", 5)
+    engine = Engine(c, info, broker, StateStore(tmp_path / "state.json"),
+                    FakeStrategy(), Guard(c), tmp_path, lambda message: None)
+    engine.state.position = Position(Side.LONG, 0.1, 100, 99)
+
+    engine.reconcile_start()
+    assert engine.state.halted_reason is not None
+    assert engine.state.halted_reason.startswith("position mismatch:")
 
 
 def test_live_opposite_signal_closes(tmp_path, monkeypatch):
