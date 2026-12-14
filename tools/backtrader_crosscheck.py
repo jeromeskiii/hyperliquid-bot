@@ -116,6 +116,8 @@ class HlbotPort(bt.Strategy):
         self.bracket: list = []
         self.execs: list[tuple[int, str, int]] = []
         self.signals: list[int] = []
+        self.submitted = 0
+        self.seen_refs: set[int] = set()
 
     # -- guards ---------------------------------------------------------
     def _blocked(self, when: datetime) -> bool:
@@ -170,6 +172,7 @@ class HlbotPort(bt.Strategy):
         if self.bracket and order.ref == self.bracket[0].ref:
             self.pending = False
             if order.status == order.Completed:
+                self.seen_refs.add(order.ref)
                 self.entry_size = abs(order.executed.size)
                 self.execs.append((self._epoch_ms(),
                                    "buy" if order.isbuy() else "sell",
@@ -187,10 +190,11 @@ class HlbotPort(bt.Strategy):
         self.bracket = [self.bracket[0], stop_order]
         if self.p.tp_r > 0:
             tp = entry + self.stop_dist * self.p.tp_r if side > 0 else entry - self.stop_dist * self.p.tp_r
-            tp_order = self.sell(size=self.entry_size, exectype=bt.Order.Limit, price=tp) if side > 0 else \
-                self.buy(size=self.entry_size, exectype=bt.Order.Limit, price=tp)
+            # oco= must be set at creation; addinfo() only attaches metadata.
+            tp_order = (self.sell(size=self.entry_size, exectype=bt.Order.Limit, price=tp, oco=stop_order)
+                        if side > 0 else
+                        self.buy(size=self.entry_size, exectype=bt.Order.Limit, price=tp, oco=stop_order))
             self.bracket.append(tp_order)
-            stop_order.addinfo(oco=tp_order)
 
     def notify_trade(self, trade):
         if not trade.isclosed:
@@ -239,6 +243,7 @@ class HlbotPort(bt.Strategy):
         self.stop_dist = stop_distance
         self.entry_size = size
         self.pending = True
+        self.submitted += 1
         self.bracket = [self.buy(size=size, exectype=bt.Order.Market)]
 
     def stop(self):
@@ -370,10 +375,10 @@ def main() -> int:
     cerebro.broker.setcash(cfg.equity_usd)
     cerebro.broker.setcommission(commission=0.00045, leverage=cfg.max_leverage,
                                  automargin=True, stocklike=True)
-    # hlbot fills a gapped stop at the stop price and never fills a limit better,
-    # so turn off backtrader's gap matching for the comparison.
-    cerebro.broker.set_slippage_perc(perc=0.0005, slip_open=False, slip_match=False,
-                                     slip_limit=False, slip_out=False)
+    # Slippage on every fill, like hlbot's paper book. Gap behaviour is left at
+    # backtrader's default (a stop that gaps fills at the open, not the trigger),
+    # which is the pessimistic reading of the two.
+    cerebro.broker.set_slippage_perc(perc=0.0005)
     data = bt.feeds.GenericCSVData(
         dataname=str(csv_path),
         dtformat=lambda raw: datetime.fromtimestamp(int(raw) / 1000, UTC).replace(tzinfo=None),
@@ -431,6 +436,7 @@ def main() -> int:
     near = {ts for ts in hl_map if any(ts + d * step in bt_map for d in (-1, 0, 1))}
     same_side = sum(1 for ts in near if hl_map[ts] in
                     [bt_map.get(ts + d * step) for d in (-1, 0, 1)])
+    print(f"submitted {strat.submitted}, completed-and-seen {len(strat.seen_refs)}")
     print(f"entry bars: hlbot {len(hl_map)}, backtrader {len(bt_map)}, exact {len(exact)}, "
           f"within 1 bar {len(near)} ({100 * len(near) / len(hl_map) if hl_map else 0:.1f}%), "
           f"same side {same_side}")
