@@ -37,8 +37,9 @@ hlbot/risk.py        stop-based sizing, rounding, day/cooldown guards
 hlbot/broker.py      PaperBroker and signed LiveBroker
 hlbot/engine.py      loop, exits-first, reconciliation, status file
 hlbot/backtest.py    deterministic historical simulation
-hlbot/state.py       atomic JSON state
-hlbot/cli.py         init / doctor / account / transfer / backtest / run / status / halt / resume
+hlbot/state.py       atomic JSON state, directory lock
+hlbot/alert.py       webhook alerts for guard trips and a silent loop
+hlbot/cli.py         init / doctor / account / transfer / backtest / run / status / halt / resume / heartbeat
 ```
 
 ## Install
@@ -106,6 +107,11 @@ estimate, not historical funding. Backtests are still optimistic: they assume
 your order is filled at the next open and cannot model queue position or gaps
 through the stop (a gap fills at the stop price here).
 
+The info API returns at most 5000 candles per request, so a `--days` window
+longer than that truncates from the start: 90 days of 5m is really the last
+~17 days. Read the `candles` field before believing a window. One run is one
+sample; vary the timeframe and funding and see whether anything survives.
+
 ## Testnet
 
 1. Create a **separate** wallet; never reuse a mainnet key.
@@ -142,11 +148,24 @@ Before the first funded run:
 - Run `hlbot backtest` on the same coin/timeframe and read the drawdown, not just
   the return.
 
+Gate to funded mainnet, in order:
+
+1. Clean `pytest` at HEAD and no uncommitted diff in the order path.
+2. A week on testnet at the intended timeframe (paper does not prove fills).
+3. The same backtest on the live coin, with funding set honestly: profit factor
+   and expectancy in R, not return. Near or under 1 means this is an
+   edge-probing instrument, so size it like one.
+4. `alert_webhook` set and the heartbeat job loaded.
+5. Fresh state directory; no foreign positions; `doctor` shows the expected
+   address and perp equity.
+6. Then leave it alone long enough to collect a real sample.
+
 ## Operations
 
 ```sh
 hlbot halt      # create data/<network>/<coin>/KILL: no new entries
 hlbot resume    # remove it
+hlbot heartbeat # exit 2 and alert if status.json is stale
 ```
 
 `status.json` is written every loop. A live restart reads the exchange position
@@ -156,10 +175,30 @@ stop/take-profit oids before trading resumes (a warning is logged if the positio
 has none). `close_on_exit = true` market-closes an
 open position on SIGINT/SIGTERM (the default leaves it with its stop).
 
+Only one process may run per state directory: `run` takes an exclusive lock on
+it and refuses to start if another holds it. `status`, `halt` and `resume` do not
+need the lock.
+
+### Alerts
+
+Set `alert_webhook` in the config (or `HL_ALERT_WEBHOOK`, which wins) to a
+webhook that accepts `POST {"text": "..."}`. The bot posts once per transition
+into a blocked state: the daily loss limit, a cooldown after consecutive losses,
+a manual `KILL`, and every halt (position mismatch, equity exhausted). It does
+not post when the state clears.
+
+The loop dying is invisible from inside, so watch it from outside: the heartbeat
+command is meant for a timer (`deploy/com.hlbot.heartbeat.plist.template` runs
+every five minutes). It exits 2 and alerts when `status.json` is older than
+`--max-age-seconds` (default `max(60, 3 * poll_seconds)`), and re-alerts at most
+once per limit. Load it with the bot and unload both together.
+
 State is in `data/<network>/<coin>/state.json`. Back it up; deleting it loses the
 day guard and the bot adopts the exchange position on the next start.
 
-A launchd template lives in `deploy/com.hlbot.plist.template`.
+A launchd template lives in `deploy/com.hlbot.plist.template`; `run-hlbot.sh`
+caffeinates the Mac and waits for the checkout to appear, so a volume that
+mounts late does not silently mean "no bot".
 
 ## Safety model and limits
 
@@ -171,14 +210,20 @@ A launchd template lives in `deploy/com.hlbot.plist.template`.
 - Exits are checked once per closed candle in paper/backtest. The live path relies
   on exchange trigger orders, which fire intrabar.
 - Stops are market triggers: fast moves can fill worse than the trigger.
-- One process per state directory. Two live runners on the same account can
-  double orders; the state file is not locked across processes.
+- One process per state directory, enforced by a directory lock. The lock is
+  advisory and per-host; it cannot see a second host trading the same account.
 - Hyperliquid minimum order value is $10; orders below `min_notional_usd` are
   skipped rather than shrunk.
 - An API wallet is supported only through `HL_ACCOUNT_ADDRESS`; agent-wallet
   approval itself is done in the Hyperliquid UI.
 - No websocket: decisions are polled (`poll_seconds`), so a decision can be up to
   one poll late.
+- Alerts are webhook-only and best effort: a dead endpoint or an offline Mac
+  loses them, and nothing retries. The heartbeat only proves the process is
+  writing status, not that the exchange path works.
+- The checkout lives on an external volume; if it unmounts at boot launchd cannot
+  exec the helper at all. `run-hlbot.sh` waits for a late mount, but keeping the
+  job loaded across an unplugged disk is still manual.
 - A fresh process's first live aggressive order can be rejected with "wallet
   does not exist" until collateral has been held for perp (cause unconfirmed).
   The broker then rests and cancels a far limit, verifies both steps, and
