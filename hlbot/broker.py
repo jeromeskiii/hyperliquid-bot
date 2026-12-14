@@ -267,30 +267,47 @@ class LiveBroker:
     def close(self, ts: int, ref_price: float, reason: str) -> Fill:
         if self.state is None or self.state.position is None:
             raise BrokerError("no live position to close")
-        for oid in (self.stop_oid, self.tp_oid):
-            if oid:
+        # Cancel TP first so the protective stop stays in place until the
+        # market close is imminent. Never close against an unconfirmed cancel:
+        # a resting trigger could otherwise affect the next position.
+        for label, attr in (("take-profit", "tp_oid"), ("stop", "stop_oid")):
+            oid = getattr(self, attr)
+            if not oid:
+                continue
+            try:
+                response = self.exchange.cancel(self.cfg.coin, oid)
+                statuses = response.get("response", {}).get("data", {}).get("statuses")
+                if response.get("status") != "ok" or statuses != ["success"]:
+                    raise BrokerError(f"cancel response: {response}")
+            except Exception as error:
                 try:
-                    self.exchange.cancel(self.cfg.coin, oid)
-                except Exception:
-                    pass
+                    orders = self.info.frontend_open_orders(self.address)
+                    resting = any(order.get("coin") == self.cfg.coin and
+                                  str(order.get("oid")) == str(oid) for order in orders)
+                    detail = "still resting" if resting else "not in open orders; inspect position"
+                except Exception as lookup_error:
+                    detail = f"order lookup failed: {lookup_error}; inspect position"
+                raise BrokerError(
+                    f"{label} trigger {oid} cancellation not confirmed ({detail}): {error}"
+                ) from error
+            setattr(self, attr, None)
         pos = self.state.position
         try:
             res = self.exchange.market_close(self.cfg.coin, pos.size)
-        except Exception:
-            # Triggers were cancelled first; put protection back before raising.
+            statuses = self._statuses(res)
+            filled = next((s["filled"] for s in statuses if "filled" in s), None)
+            if not filled:
+                raise BrokerError(f"close not filled: {statuses}")
+        except Exception as error:
+            # A transport error, rejected response, or missing fill all leave
+            # the local position open. Restore protection before surfacing it.
             try:
                 self.place_triggers(pos)
-            except Exception:
-                pass
+            except Exception as protection_error:
+                raise BrokerError(
+                    f"close failed ({error}); could not restore triggers: {protection_error}"
+                ) from error
             raise
-        statuses = self._statuses(res)
-        filled = next((s["filled"] for s in statuses if "filled" in s), None)
-        if not filled:
-            try:
-                self.place_triggers(pos)
-            except Exception:
-                pass
-            raise BrokerError(f"close not filled: {statuses}")
         px = float(filled["avgPx"])
         got = float(filled["totalSz"])
         fee = px * got * self.cfg.taker_fee_bps / 10_000

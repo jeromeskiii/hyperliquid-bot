@@ -91,7 +91,93 @@ def test_close_cancels_triggers_and_books_pnl(patched):
     assert state.position is None
     assert broker.exchange.closed == [1.0]
     assert len(broker.exchange.cancelled) == 2
+    assert broker.exchange.cancelled == [103, 102]  # TP first; stop protects until close
     assert state.wins == 0  # wins are the guard's job, not the broker's
+
+
+@pytest.mark.parametrize("response", [
+    {"status": "err", "response": "not authorized"},
+    {"status": "ok", "response": {"data": {"statuses": [{"error": "not cancelled"}]}}},
+    {"status": "ok", "response": {"data": {"statuses": []}}},
+])
+def test_close_refuses_unconfirmed_tp_cancel(patched, response):
+    info = FakeInfo(triggers=[{"coin": "BTC", "oid": 103}])
+    broker = LiveBroker(cfg(), info, object(), "0xabc", 3)
+    state = AccountState(equity=10_000)
+    broker.attach(state)
+    broker.open(Side.LONG, 1, 1, 100)
+    state.position.stop, state.position.take_profit = 99, 102
+    broker.place_triggers(state.position)
+    broker.exchange.cancel = lambda coin, oid: response
+
+    with pytest.raises(BrokerError, match="take-profit trigger .*not confirmed"):
+        broker.close(2, 101, "signal")
+    assert broker.exchange.closed == []
+    assert broker.stop_oid == 102
+    assert state.position is not None
+
+
+def test_close_refuses_cancel_transport_error(patched):
+    broker = LiveBroker(cfg(), FakeInfo(triggers=[{"coin": "BTC", "oid": 103}]),
+                        object(), "0xabc", 3)
+    state = AccountState(equity=10_000)
+    broker.attach(state)
+    broker.open(Side.LONG, 1, 1, 100)
+    state.position.stop, state.position.take_profit = 99, 102
+    broker.place_triggers(state.position)
+
+    def disconnected(coin, oid):
+        raise RuntimeError("disconnected")
+
+    broker.exchange.cancel = disconnected
+    with pytest.raises(BrokerError, match="take-profit trigger .*not confirmed"):
+        broker.close(2, 101, "signal")
+    assert broker.exchange.closed == []
+    assert broker.stop_oid == 102
+    assert state.position is not None
+
+
+def test_close_refuses_stop_cancel_after_tp_cancelled(patched):
+    broker = LiveBroker(cfg(), FakeInfo(triggers=[{"coin": "BTC", "oid": 102}]),
+                        object(), "0xabc", 3)
+    state = AccountState(equity=10_000)
+    broker.attach(state)
+    broker.open(Side.LONG, 1, 1, 100)
+    state.position.stop, state.position.take_profit = 99, 102
+    broker.place_triggers(state.position)
+    original_cancel = broker.exchange.cancel
+
+    def cancel(coin, oid):
+        if oid == broker.stop_oid:
+            return {"status": "ok", "response": {"data": {"statuses": [{"error": "busy"}]}}}
+        return original_cancel(coin, oid)
+
+    broker.exchange.cancel = cancel
+    with pytest.raises(BrokerError, match="stop trigger .*not confirmed"):
+        broker.close(2, 101, "signal")
+    assert broker.exchange.cancelled == [103]
+    assert broker.exchange.closed == []
+    assert broker.tp_oid is None
+    assert broker.stop_oid == 102
+    assert state.position is not None
+
+
+def test_rejected_close_restores_triggers_after_confirmed_cancellation(patched):
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    state = AccountState(equity=10_000)
+    broker.attach(state)
+    broker.open(Side.LONG, 1, 1, 100)
+    state.position.stop, state.position.take_profit = 99, 102
+    broker.place_triggers(state.position)
+    broker.exchange.market_close = lambda coin, size: {
+        "status": "err", "response": "close rejected"}
+
+    with pytest.raises(BrokerError, match="order rejected"):
+        broker.close(2, 101, "signal")
+    assert state.position is not None
+    assert broker.exchange.cancelled == [103, 102]
+    assert broker.stop_oid == 104
+    assert broker.tp_oid == 105
 
 
 def test_rejected_entry_raises(patched):
