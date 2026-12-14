@@ -29,7 +29,7 @@ class FakeExchange:
 
     def cancel(self, name, oid):
         self.cancelled.append(oid)
-        return {"status": "ok"}
+        return {"status": "ok", "response": {"type": "cancel", "data": {"statuses": ["success"]}}}
 
     def market_close(self, name, sz=None):
         self.orders.append(("close", name, sz))
@@ -164,6 +164,74 @@ def test_open_skips_materialization_when_first_try_fills(patched):
     broker.open(Side.LONG, 0.2, 1, 100.0)
     assert [o[0] for o in broker.exchange.orders] == ["open"]
     assert broker.exchange.cancelled == []
+
+
+def _rejecting_broker(monkeypatch_orders, cancels):
+    class Rejecting(FakeExchange):
+        def __init__(self, *a, **k):
+            super().__init__()
+            self.market_opens = 0
+
+        def market_open(self, *a, **k):
+            self.market_opens += 1
+            if self.market_opens == 1:
+                return {"status": "err", "response": "User or API Wallet 0xabc does not exist."}
+            return super().market_open(*a, **k)
+
+        def order(self, *a, **k):
+            kind, name, is_buy, sz = a[0], a[1], a[2], a[3]
+            self.orders.append(("trigger", name, is_buy, sz, k.get("order_type", a[4] if len(a) > 4 else None)))
+            return monkeypatch_orders()
+
+        def cancel(self, name, oid):
+            self.cancelled.append(oid)
+            return cancels()
+
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    broker.exchange = Rejecting()
+    return broker
+
+
+def test_materialize_filled_on_arrival_fails_closed(patched):
+    broker = _rejecting_broker(
+        lambda: {"status": "ok", "response": {"data": {"statuses": [
+            {"filled": {"totalSz": "0.2", "avgPx": "99.0", "oid": 1}}]}}},
+        lambda: {"status": "ok", "response": {"data": {"statuses": ["success"]}}})
+    with pytest.raises(BrokerError, match="filled before the retry"):
+        broker.open(Side.LONG, 0.2, 1, 100.0)
+    assert broker.exchange.market_opens == 1
+    assert broker.exchange.cancelled == []
+
+
+def test_materialize_cancel_unconfirmed_and_still_open_fails_closed(patched):
+    broker = _rejecting_broker(
+        lambda: {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 777}}]}}},
+        lambda: {"status": "ok", "response": {"data": {"statuses": [{"error": "oops"}]}}})
+    broker.info = FakeInfo(triggers=[{"coin": "BTC", "oid": 777}])
+    with pytest.raises(BrokerError, match="still resting"):
+        broker.open(Side.LONG, 0.2, 1, 100.0)
+    assert broker.exchange.market_opens == 1
+
+
+def test_materialize_cancel_unconfirmed_and_gone_fails_closed(patched):
+    broker = _rejecting_broker(
+        lambda: {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 777}}]}}},
+        lambda: {"status": "ok", "response": {"data": {"statuses": [{"error": "oops"}]}}})
+    with pytest.raises(BrokerError, match="likely filled"):
+        broker.open(Side.LONG, 0.2, 1, 100.0)
+    assert broker.exchange.market_opens == 1
+
+
+def test_materialize_cancel_exception_fails_closed(patched):
+    def boom():
+        raise RuntimeError("network")
+
+    broker = _rejecting_broker(
+        lambda: {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 777}}]}}},
+        boom)
+    with pytest.raises(BrokerError, match="could not cancel materializing order 777"):
+        broker.open(Side.LONG, 0.2, 1, 100.0)
+    assert broker.exchange.market_opens == 1
 
 
 def test_recover_triggers_classifies_long_stop_and_tp(patched):
