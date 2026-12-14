@@ -397,3 +397,88 @@ def test_exchange_close_uses_user_fill_pnl(tmp_path, monkeypatch):
     assert fill.pnl == pytest.approx(-0.07)
     assert fill.price == pytest.approx(57.40)
     assert fill.reason == "exchange"
+
+
+def test_restart_reanchors_day_guard_and_loss_streak(tmp_path, monkeypatch):
+    from hlbot.broker import LiveBroker
+
+    class Ex:
+        def __init__(self, *a, **k): pass
+        def update_leverage(self, *a, **k): pass
+        def order(self, *a, **k): pass
+
+    now = 1_800_000_000_000
+
+    class Info(FakeInfo):
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": "100"}}
+
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[1, "125.0"], [2, "100.0"]],
+                             "pnlHistory": [[1, "0.0"], [2, "-25.0"]]}]]
+
+        def user_fills(self, address):
+            return [{"time": now - 60_000, "dir": "Close Long", "closedPnl": "-3.0"},
+                    {"time": now - 120_000, "dir": "Close Long", "closedPnl": "-2.0"},
+                    {"time": now - 180_000, "dir": "Close Long", "closedPnl": "-1.0"}]
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    c = cfg()
+    info = Info(now - INTERVAL_MS["15m"])
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    engine = Engine(c, info, broker, StateStore(tmp_path / "state.json"),
+                    FakeStrategy(), Guard(c), tmp_path, lambda message: None)
+    # A fresh state directory seeded mid-day: the day looks calm and unstreaked.
+    engine.state.day = utc_day(now)
+    engine.state.equity = 100.0
+    engine.state.day_start_equity = 99.0
+    engine.state.consecutive_losses = 0
+
+    engine.reconcile_start(now)
+
+    assert engine.state.day_start_equity == pytest.approx(125.0)
+    assert engine.state.consecutive_losses == 0  # three losses already armed a cooldown
+    assert engine.state.cooldown_until == pytest.approx((now - 60_000) + 60 * 60_000)
+    # 25% of the day gone is well past a 3% limit.
+    assert engine.guard.blocked(engine.state, now) == "daily-loss-limit"
+
+
+def test_restart_keeps_a_spent_cooldown_spent(tmp_path, monkeypatch):
+    from hlbot.broker import LiveBroker
+
+    class Ex:
+        def __init__(self, *a, **k): pass
+        def update_leverage(self, *a, **k): pass
+
+    now = 1_800_000_000_000
+    long_ago = now - 5 * 60 * 60_000
+
+    class Info(FakeInfo):
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": "100"}}
+
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[1, "100.0"]],
+                             "pnlHistory": [[1, "0.0"]]}]]
+
+        def user_fills(self, address):
+            return [{"time": long_ago, "dir": "Close Long", "closedPnl": "-1.0"},
+                    {"time": long_ago - 1, "dir": "Close Long", "closedPnl": "-1.0"},
+                    {"time": long_ago - 2, "dir": "Close Long", "closedPnl": "-1.0"},
+                    {"time": long_ago - 3, "dir": "Close Long", "closedPnl": "-1.0"}]
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    c = cfg()
+    info = Info(now)
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    engine = Engine(c, info, broker, StateStore(tmp_path / "state.json"),
+                    FakeStrategy(), Guard(c), tmp_path, lambda message: None)
+    engine.state.day = utc_day(now)
+    engine.state.equity = 100.0
+    engine.state.day_start_equity = 100.0
+
+    engine.reconcile_start(now)
+
+    assert engine.state.consecutive_losses == 1  # 4 losses, limit 3
+    assert engine.state.cooldown_until == 0
+    assert engine.guard.blocked(engine.state, now) is None

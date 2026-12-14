@@ -160,6 +160,52 @@ class LiveBroker:
             return usdc + unrealized
         return float(raw["marginSummary"]["accountValue"])
 
+    def guard_baseline(self, now_ms: int) -> dict[str, Any] | None:
+        """Exchange-side anchors for the day-loss and loss-streak guards.
+
+        Local state alone cannot carry the guards across a restart into a fresh
+        state directory: it understates the day's loss and forgets the streak.
+        Take the day's opening equity from the portfolio history's first sample
+        inside the UTC day (the hourly bucket reaches back a day, so midnight is
+        always in it) and count the trailing run of losing closes, so a restart
+        resumes where the account actually is.
+        """
+        try:
+            history = self.info.portfolio(self.address) or []
+        except Exception:
+            return None
+        midnight = now_ms - now_ms % 86_400_000
+        day_open = None
+        for label, bucket in history:
+            if label != "day":
+                continue
+            values = bucket.get("accountValueHistory") or []
+            if not values:
+                continue
+            pnls = dict(bucket.get("pnlHistory") or [])
+            same_day = [v for v in values if int(v[0]) >= midnight]
+            if same_day:
+                day_open = float(same_day[0][1])
+            else:  # only samples from before midnight: back out the window PnL
+                day_open = float(values[-1][1]) - float(pnls.get(values[-1][0], 0) or 0)
+        if day_open is None or day_open <= 0:
+            return None
+        losses, last_loss = 0, 0
+        try:
+            fills = self.info.user_fills(self.address) or []
+        except Exception:
+            fills = []
+        for fill in sorted(fills, key=lambda f: int(f.get("time", 0)), reverse=True):
+            direction = str(fill.get("dir", ""))
+            if not (direction.startswith("Close") or ">" in direction):
+                continue
+            if float(fill.get("closedPnl", 0)) >= 0:
+                break
+            losses += 1
+            if not last_loss:
+                last_loss = int(fill.get("time", 0))
+        return {"day_open": day_open, "trailing_losses": losses, "last_loss_ms": last_loss}
+
     def recover_triggers(self, pos: Position) -> int:
         """Re-learn the resting exchange stop/TP after a restart.
 

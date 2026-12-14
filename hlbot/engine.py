@@ -12,7 +12,7 @@ from .api import ApiError, InfoClient
 from .broker import BrokerError, LiveBroker, PaperBroker
 from .config import Config
 from .models import Candle, ExitReason, Fill, Position, Side
-from .risk import Guard, size_position
+from .risk import Guard, size_position, utc_day
 from .state import StateStore
 from .strategy import EmaAtrStrategy
 
@@ -108,7 +108,7 @@ class Engine:
             return self.state.position.entry if self.state.position else self.state.equity
 
     # -- live reconciliation --------------------------------------------
-    def reconcile_start(self) -> None:
+    def reconcile_start(self, now_ms: int | None = None) -> None:
         if not isinstance(self.broker, LiveBroker):
             return
         if not self.state.last_candle_ts and not self.state.fills:
@@ -118,6 +118,7 @@ class Engine:
             self.state.day_start_equity = equity
             self.log(f"account equity {equity:.2f}")
         exchange_pos = self.broker.reconcile()
+        self._anchor_guards(int(time.time() * 1000) if now_ms is None else int(now_ms))
         local = self.state.position
         if exchange_pos is None and local is None:
             return
@@ -147,6 +148,39 @@ class Engine:
             else:
                 self.log("exchange position matches state; warn: no exchange triggers found")
         self.store.save(self.state)
+
+    def _anchor_guards(self, now_ms: int) -> None:
+        """Re-seat the day guard and loss streak from the exchange record.
+
+        A restart into a fresh state directory used to re-open the day's risk:
+        the day baseline was the *current* equity, not the day's opening one.
+        """
+        baseline = self.broker.guard_baseline(now_ms)
+        if not baseline:
+            return
+        day = utc_day(now_ms)
+        if self.state.day != day:
+            # roll_day will re-baseline at the next step; nothing to compare.
+            return
+        if abs(self.state.day_start_equity - baseline["day_open"]) > 0.01:
+            self.log(f"day baseline re-anchored {self.state.day_start_equity:.2f} "
+                     f"-> {baseline['day_open']:.2f}")
+        self.state.day_start_equity = baseline["day_open"]
+        limit = max(1, self.cfg.max_consecutive_losses)
+        losses = int(baseline["trailing_losses"])
+        # record_close resets the counter when it arms a cooldown, so a restored
+        # run beyond the limit means the cooldown was already spent.
+        self.state.consecutive_losses = losses % limit
+        if losses >= limit:
+            until = int(baseline["last_loss_ms"]) + self.cfg.cooldown_minutes * 60_000
+            if until > now_ms:
+                self.state.cooldown_until = max(self.state.cooldown_until, until)
+                self.log(f"restored loss streak {losses}: cooldown re-armed "
+                         f"{(until - now_ms) / 60_000:.0f}m")
+            else:
+                self.log(f"restored loss streak {losses}: cooldown already spent")
+        elif losses:
+            self.log(f"restored loss streak {losses}")
 
     def _check_live_closed(self, now_ms: int, mark: float, prior_equity: float) -> bool:
         if not isinstance(self.broker, LiveBroker) or not self.state.position:

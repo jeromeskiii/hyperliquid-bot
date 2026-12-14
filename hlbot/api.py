@@ -138,6 +138,10 @@ class InfoClient:
     def user_fills(self, address: str) -> list[dict[str, Any]]:
         return self._post({"type": "userFills", "user": address})
 
+    def portfolio(self, address: str) -> list[Any]:
+        """Account-value and PnL history buckets (``day``, ``week``, ...)."""
+        return self._post({"type": "portfolio", "user": address})
+
     def open_orders(self, address: str) -> list[dict[str, Any]]:
         return self._post({"type": "openOrders", "user": address})
 

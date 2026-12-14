@@ -198,7 +198,10 @@ every five minutes). It exits 2 and alerts when `status.json` is older than
 once per limit. Load it with the bot and unload both together.
 
 State is in `data/<network>/<coin>/state.json`. Back it up; deleting it loses the
-day guard and the bot adopts the exchange position on the next start.
+day guard and the bot adopts the exchange position on the next start. The day's
+opening equity and the trailing loss run are also re-read from the exchange on a
+live start (`portfolio` history and fills), so starting on a fresh state
+directory cannot silently reset the day limit or the cooldown streak.
 
 A launchd template lives in `deploy/com.hlbot.plist.template`; `run-hlbot.sh`
 caffeinates the Mac and waits for the checkout to appear, so a volume that
@@ -220,7 +223,9 @@ exchange position, and the exchange-side stop keeps working while it is down.
   leaves the machine.
 - The bot is a taker. Fees and slippage are charged on every fill.
 - The daily loss and consecutive-loss guards are evaluated on realized and
-  marked equity. A gap can exceed the daily limit before the next poll.
+  marked equity. A gap can exceed the daily limit before the next poll. On a
+  live start both are re-seated from the exchange, but the day baseline is a
+  once-an-hour portfolio sample, so it can be up to an hour off.
 - Exits are checked once per closed candle in paper/backtest. The live path relies
   on exchange trigger orders, which fire intrabar.
 - Stops are market triggers: fast moves can fill worse than the trigger.
