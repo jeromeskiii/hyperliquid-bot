@@ -61,19 +61,40 @@ class PaperBroker:
         return fill
 
     def check_candle(self, candle: Candle, funding_hour: float | None = None) -> Fill | None:
-        """Apply funding then stop/TP against this candle, stop first."""
+        """Apply funding then stop/TP against this candle, stop first.
+
+        A bar that opens beyond a level fills there, not at the level: the
+        exchange trigger becomes a market order the moment it is breached, and
+        a gap is the price that order actually gets. Filling a gapped stop at
+        the stop price was the backtest's main optimism. A bar opening already
+        past the target fills at the open too (a resting limit is marketable),
+        and that check comes first: the position is gone before the bar's low
+        can matter.
+        """
         pos = self.state.position
         if funding_hour is not None and pos:
             self.state.equity -= pos.notional * funding_hour * pos.side.sign
         if not pos:
             return None
-        stop_hit = candle.low <= pos.stop if pos.side is Side.LONG else candle.high >= pos.stop
-        if stop_hit:
-            return self.close(candle.ts, pos.stop, ExitReason.STOP.value)
-        if pos.take_profit is not None:
-            tp_hit = candle.high >= pos.take_profit if pos.side is Side.LONG else candle.low <= pos.take_profit
-            if tp_hit:
-                return self.close(candle.ts, pos.take_profit, ExitReason.TAKE_PROFIT.value)
+        tp = pos.take_profit
+        if pos.side is Side.LONG:
+            if tp is not None and candle.open >= tp:
+                return self.close(candle.ts, candle.open, ExitReason.TAKE_PROFIT.value)
+            if candle.open <= pos.stop:
+                return self.close(candle.ts, candle.open, ExitReason.STOP.value)
+            if candle.low <= pos.stop:
+                return self.close(candle.ts, pos.stop, ExitReason.STOP.value)
+            if tp is not None and candle.high >= tp:
+                return self.close(candle.ts, tp, ExitReason.TAKE_PROFIT.value)
+        else:
+            if tp is not None and candle.open <= tp:
+                return self.close(candle.ts, candle.open, ExitReason.TAKE_PROFIT.value)
+            if candle.open >= pos.stop:
+                return self.close(candle.ts, candle.open, ExitReason.STOP.value)
+            if candle.high >= pos.stop:
+                return self.close(candle.ts, pos.stop, ExitReason.STOP.value)
+            if tp is not None and candle.low <= tp:
+                return self.close(candle.ts, tp, ExitReason.TAKE_PROFIT.value)
         return None
 
     def mark(self) -> float:

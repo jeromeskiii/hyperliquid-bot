@@ -65,6 +65,61 @@ def test_short_stop_on_high():
     assert fill is not None and fill.pnl < 0
 
 
+def test_long_stop_gap_fills_at_open_not_the_stop():
+    st = state()
+    broker = PaperBroker(cfg(), 3, st)
+    broker.open(Side.LONG, 10, 1, 100.0)
+    st.position.stop = 99.0
+    # opens 1% under the stop: the trigger is market, so the fill is the open
+    fill = broker.check_candle(Candle(2, 98.0, 98.2, 96.0, 97.0))
+    assert fill is not None and fill.reason == ExitReason.STOP.value
+    assert fill.price == pytest.approx(98.0 * (1 - 10 / 10_000))
+
+
+def test_short_stop_gap_fills_at_open_not_the_stop():
+    st = state()
+    broker = PaperBroker(cfg(), 3, st)
+    broker.open(Side.SHORT, 10, 1, 100.0)
+    st.position.stop = 101.0
+    fill = broker.check_candle(Candle(2, 103.0, 104.0, 102.5, 103.0))
+    assert fill is not None and fill.reason == ExitReason.STOP.value
+    assert fill.price == pytest.approx(103.0 * (1 + 10 / 10_000))
+
+
+def test_long_gap_through_target_fills_at_open():
+    st = state()
+    broker = PaperBroker(cfg(), 3, st)
+    broker.open(Side.LONG, 10, 1, 100.0)
+    st.position.stop = 99.0
+    st.position.take_profit = 101.0
+    # opens above the target, then trades all the way down through the stop:
+    # the marketable limit is gone at the open, so the target wins
+    fill = broker.check_candle(Candle(2, 102.5, 103.0, 98.0, 98.5))
+    assert fill is not None and fill.reason == ExitReason.TAKE_PROFIT.value
+    assert fill.price == pytest.approx(102.5 * (1 - 10 / 10_000))
+    assert fill.pnl > 0
+
+
+def test_short_gap_through_target_fills_at_open():
+    st = state()
+    broker = PaperBroker(cfg(), 3, st)
+    broker.open(Side.SHORT, 10, 1, 100.0)
+    st.position.stop = 101.0
+    st.position.take_profit = 99.0
+    fill = broker.check_candle(Candle(2, 97.5, 102.0, 97.0, 101.5))
+    assert fill is not None and fill.reason == ExitReason.TAKE_PROFIT.value
+    assert fill.price == pytest.approx(97.5 * (1 + 10 / 10_000))
+
+
+def test_intrabar_stop_still_fills_at_the_stop():
+    st = state()
+    broker = PaperBroker(cfg(), 3, st)
+    broker.open(Side.LONG, 10, 1, 100.0)
+    st.position.stop = 99.0
+    fill = broker.check_candle(Candle(2, 100.0, 100.5, 98.5, 99.5))
+    assert fill is not None and fill.price == pytest.approx(99.0 * (1 - 10 / 10_000))
+
+
 def test_funding_long_pays_positive_rate():
     st = state()
     broker = PaperBroker(cfg(), 3, st)

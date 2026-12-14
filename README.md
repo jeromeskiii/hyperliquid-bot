@@ -103,9 +103,10 @@ Paper state lives in `data/<network>/<coin>/`. Paper equity starts at
 
 Reports return, buy-and-hold comparison, max drawdown, win rate, profit factor,
 expectancy in R, fees and an annualized Sharpe. Funding is an optional constant
-estimate, not historical funding. Backtests are still optimistic: they assume
-your order is filled at the next open and cannot model queue position or gaps
-through the stop (a gap fills at the stop price here).
+estimate, not historical funding. A bar that opens past the stop fills at the
+open, not at the stop price, the same way the exchange would. What is still
+optimistic: orders are assumed filled, queue position and partial fills are not
+modelled, and a limit is filled the moment it is touched.
 
 The info API returns at most 5000 candles per request, so a `--days` window
 longer than that truncates from the start: 90 days of 5m is really the last
