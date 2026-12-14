@@ -179,9 +179,10 @@ A launchd template lives in `deploy/com.hlbot.plist.template`.
   approval itself is done in the Hyperliquid UI.
 - No websocket: decisions are polled (`poll_seconds`), so a decision can be up to
   one poll late.
-- On a unified account, the first live entry in a fresh process can be rejected
-  with "wallet does not exist" until collateral has been held for perp; the
-  broker rests and cancels a far limit and retries once.
+- A fresh process's first live aggressive order can be rejected with "wallet
+  does not exist" until collateral has been held for perp (cause unconfirmed).
+  The broker then rests and cancels a far limit, verifies both steps, and
+  retries once; if that limit fills or cannot be cancelled it fails closed.
 - The strategy is a trend follower. In chop it loses to fees; the backtest above
   is one sample, not an edge proof.
 
