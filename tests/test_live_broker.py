@@ -450,3 +450,23 @@ def test_guard_baseline_uses_the_last_sample_of_yesterday(patched):
 def test_guard_baseline_survives_a_missing_portfolio(patched):
     broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
     assert broker.guard_baseline(1_800_000_000_000) is None
+
+
+def test_place_triggers_warns_when_the_stop_is_on_the_wrong_side(patched, capsys):
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    state = AccountState(equity=10_000, day_start_equity=10_000)
+    broker.attach(state)
+    # A long entered at 57.72 whose stop landed above it: the 01:35 case.
+    pos = Position(Side.LONG, 0.4, 57.7225, 63.15, 68.89, 0)
+    broker.place_triggers(pos)
+    out = capsys.readouterr().out
+    assert "wrong side of entry 57.7225" in out
+    assert "take-profit" not in out
+    assert len(broker.exchange.orders) == 2  # still placed, still protected
+
+
+def test_place_triggers_is_quiet_when_sides_are_right(patched, capsys):
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    broker.attach(AccountState(equity=10_000, day_start_equity=10_000))
+    broker.place_triggers(Position(Side.SHORT, 0.7, 56.311, 56.656, 55.621, 0))
+    assert "warn" not in capsys.readouterr().out

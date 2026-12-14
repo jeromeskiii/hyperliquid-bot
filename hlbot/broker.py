@@ -253,6 +253,7 @@ class LiveBroker:
     def place_triggers(self, pos: Position) -> None:
         close_buy = pos.side is Side.SHORT
         stop_px = round_price(pos.stop, self.sz_decimals)
+        self._check_sides(pos, stop_px)
         res = self.exchange.order(self.cfg.coin, close_buy, pos.size, stop_px,
                                   {"trigger": {"triggerPx": stop_px, "isMarket": True, "tpsl": "sl"}},
                                   reduce_only=True)
@@ -263,6 +264,25 @@ class LiveBroker:
                                       {"trigger": {"triggerPx": tp_px, "isMarket": True, "tpsl": "tp"}},
                                       reduce_only=True)
             self.tp_oid = self._oid(res)
+
+    @staticmethod
+    def _check_sides(pos: Position, stop_px: float) -> None:
+        """A trigger on the wrong side of the entry fires at once; say so.
+
+        Not raised: the position is still protected, and the exchange takes the
+        stop either way. But a stop above a long (or below a short) means the
+        stop distance it was sized from disagrees with the price it was placed
+        at, which is worth seeing in the log (happened live: a 37x ATR stop).
+        """
+        wrong_stop = stop_px > pos.entry if pos.side is Side.LONG else stop_px < pos.entry
+        if wrong_stop:
+            print(f"warn: {pos.side.value} stop {stop_px} is on the wrong side of entry "
+                  f"{pos.entry}; it will trigger immediately")
+        tp = pos.take_profit
+        if tp is not None:
+            wrong_tp = tp < pos.entry if pos.side is Side.LONG else tp > pos.entry
+            if wrong_tp:
+                print(f"warn: {pos.side.value} take-profit {tp} is on the wrong side of entry {pos.entry}")
 
     @staticmethod
     def _statuses(res: dict) -> list[dict]:
