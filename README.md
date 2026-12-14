@@ -151,7 +151,9 @@ hlbot resume    # remove it
 
 `status.json` is written every loop. A live restart reads the exchange position
 and adopts it when it matches state; a mismatch halts instead of guessing. The
-exchange-side stop survives a bot crash. `close_on_exit = true` market-closes an
+exchange-side stop survives a bot crash, and a restart re-learns the resting
+stop/take-profit oids before trading resumes (a warning is logged if the position
+has none). `close_on_exit = true` market-closes an
 open position on SIGINT/SIGTERM (the default leaves it with its stop).
 
 State is in `data/<network>/<coin>/state.json`. Back it up; deleting it loses the
