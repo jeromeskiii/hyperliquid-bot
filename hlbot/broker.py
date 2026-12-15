@@ -60,11 +60,13 @@ class PaperBroker:
         self.state.position = None
         return fill
 
-    def check_candle(self, candle: Candle, funding_per_bar: float | None = None) -> Fill | None:
+    def check_candle(self, candle: Candle, funding_per_bar: float | None = None, *,
+                     funding_hour: float | None = None) -> Fill | None:
         """Apply funding then stop/TP against this candle, stop first.
 
         ``funding_per_bar`` is the rate actually charged for this bar, not the
         hourly rate: the caller scales an hourly rate by the bar length.
+        The legacy ``funding_hour`` keyword also applies its value directly.
 
         A bar that opens beyond a level fills there, not at the level: the
         exchange trigger becomes a market order the moment it is breached, and
@@ -74,6 +76,10 @@ class PaperBroker:
         and that check comes first: the position is gone before the bar's low
         can matter.
         """
+        if funding_hour is not None:
+            if funding_per_bar is not None:
+                raise TypeError("provide only one funding rate")
+            funding_per_bar = funding_hour
         pos = self.state.position
         if funding_per_bar is not None and pos:
             self.state.equity -= pos.notional * funding_per_bar * pos.side.sign
@@ -435,7 +441,8 @@ class LiveBroker:
                 self.stop_oid = self.tp_oid = None
         return Fill(ts, pos.side, got, px, fee, reason, pnl - fee)
 
-    def check_candle(self, candle: Candle, funding_per_bar: float | None = None) -> Fill | None:
+    def check_candle(self, candle: Candle, funding_per_bar: float | None = None, *,
+                     funding_hour: float | None = None) -> Fill | None:
         """Local detection only: the exchange owns the actual trigger."""
         return None
 

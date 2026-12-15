@@ -224,6 +224,32 @@ exchange position, and the exchange-side stop keeps working while it is down.
 
 ## Safety model and limits
 
+### Remaining risks / known limitations
+
+- **Critical — live process uses older code.** Changes in this checkout do not
+  update a running process. It was not restarted because shutdown may close a
+  live position. Follow up by reviewing the position and deployment before a
+  controlled restart.
+- **High — shutdown can interrupt order placement.** A signal can arrive during
+  a signed exchange request, leaving an uncertain result or orphaned triggers.
+  A full order-lifecycle redesign was not included in this focused follow-up.
+  Follow up with deferred shutdown and exchange reconciliation, tested on testnet.
+- **High — close-fill matching is approximate.** Recent fills are matched by
+  coin, time and size, which can include unrelated trades or incomplete fills.
+  It was not redesigned without a reliable trade identifier. Follow up with
+  exchange order IDs and explicit handling of incomplete history.
+- **High — trigger responses may be ambiguous.** A filled trigger response is
+  not a resting protective stop, and transport failures can leave unknown order
+  state. Changing live recovery requires reconciliation beyond this follow-up.
+  Test and reconcile exchange positions and orders before further trading.
+- **Medium — previous performance estimates need revalidation.** Funding is a
+  per-bar approximation and past cross-check results predate its correction.
+  Re-run the comparison with current code and independently verified inputs.
+- **Medium — integer prices may be over-rounded.** Hyperliquid permits integer
+  prices with more than five significant figures, while the current rounding
+  function rounds them. This follow-up did not change execution pricing; verify
+  exchange precision rules and add regression tests before changing it.
+
 - Signing happens locally through the official `hyperliquid-python-sdk`; no key
   leaves the machine.
 - The bot is a taker. Fees and slippage are charged on every fill.
@@ -241,8 +267,8 @@ exchange position, and the exchange-side stop keeps working while it is down.
   figures, and at most `6 - szDecimals` decimals). A tick coarser than the stop
   distance leaves the stop close to the entry, so placement warns when a level
   lands on the wrong side.
-- A close can split into several IOC fills. Realized PnL and fee are summed over
-  every fill that makes up the position, not read from the last one.
+- A close can split into several IOC fills. The bot attempts to sum recent
+  close fills up to the position size; matching is approximate (see risks above).
 - One process per state directory, enforced by a directory lock. The lock is
   advisory and per-host; it cannot see a second host trading the same account.
 - Hyperliquid minimum order value is $10; orders below `min_notional_usd` are

@@ -203,6 +203,13 @@ def test_account_equity(patched):
     assert broker.account_equity() == 123.45
 
 
+def test_live_check_candle_accepts_original_funding_keyword(patched):
+    from hlbot.models import Candle
+
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    assert broker.check_candle(Candle(1, 100, 100, 100, 100), funding_hour=0.0001) is None
+
+
 def test_unified_equity_uses_spot_plus_unrealized(patched):
     class Info(FakeInfo):
         def user_abstraction(self, address): return "unifiedAccount"

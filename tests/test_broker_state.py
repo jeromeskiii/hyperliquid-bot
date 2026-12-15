@@ -129,6 +129,15 @@ def test_funding_long_pays_positive_rate():
     assert st.equity == pytest.approx(before - 10 * 100.1 * 0.0001)
 
 
+def test_original_funding_hour_keyword_is_supported():
+    st = state()
+    broker = PaperBroker(cfg(), 3, st)
+    broker.open(Side.LONG, 10, 1, 100.0)
+    before = st.equity
+    broker.check_candle(Candle(2, 100, 100.5, 99.5, 100), funding_hour=0.0001)
+    assert st.equity == pytest.approx(before - 10 * 100.1 * 0.0001)
+
+
 def test_double_open_rejected():
     broker = PaperBroker(cfg(), 3, state())
     broker.open(Side.LONG, 1, 1, 100)
