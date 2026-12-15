@@ -105,6 +105,33 @@ def test_position_side_changes_invalidate_cache():
     assert "holding long" in client.prompts[1]
 
 
+def test_hold_decisions_are_logged():
+    strategy, _ = make_strategy('{"side": "none", "confidence": 0.3, "thesis": "chop"}')
+    lines = []
+    strategy.log = lines.append
+    strategy.evaluate(candles_from([100.0] * 40))
+    assert len(lines) == 1
+    assert "llm-none" in lines[0] and "chop" in lines[0]
+
+
+def test_logged_once_per_candle():
+    strategy, _ = make_strategy('{"side": "long", "confidence": 0.9}')
+    lines = []
+    strategy.log = lines.append
+    candles = candles_from([100.0] * 40)
+    strategy.evaluate(candles)
+    strategy.evaluate(candles)
+    assert len(lines) == 1
+
+
+def test_llm_errors_are_logged():
+    strategy, _ = make_strategy(LlmError("boom"))
+    lines = []
+    strategy.log = lines.append
+    strategy.evaluate(candles_from([100.0] * 40))
+    assert "llm-error" in lines[0]
+
+
 # -- config validation -----------------------------------------------------
 
 def test_llm_strategy_requires_key_fields():

@@ -122,6 +122,9 @@ class LlmStrategy:
         self.client = client
         self._cache: dict[tuple[int, str], Signal] = {}
         self.position_side = position_side
+        # The engine sets this so every decision (including holds and errors)
+        # reaches the run log, not just entries.
+        self.log = None
 
     def warmup(self) -> int:
         return 32  # enough history for the EMA/ATR lines in the prompt
@@ -152,11 +155,19 @@ class LlmStrategy:
             reply = self.client.complete(self._user_prompt(candles))
             side, confidence, thesis = parse_decision(reply)
         except LlmError as error:
-            return Signal(None, f"llm-error: {error}", current_atr)
+            signal = Signal(None, f"llm-error: {error}", current_atr)
+            self._record(latest.ts, signal)
+            return signal
 
         if side is None or confidence < self.cfg.llm_min_confidence:
             signal = Signal(None, f"llm-none ({confidence:.2f}): {thesis}", current_atr)
         else:
             signal = Signal(side, f"llm ({confidence:.2f}): {thesis}", current_atr)
         self._cache[key] = signal
+        self._record(latest.ts, signal)
         return signal
+
+    def _record(self, candle_ts: int, signal: Signal) -> None:
+        """Log every decision, so silence and a broken model are distinguishable."""
+        if self.log:
+            self.log(f"llm decision candle={candle_ts} {signal.reason}")

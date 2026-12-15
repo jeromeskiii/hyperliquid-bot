@@ -38,6 +38,9 @@ class Engine:
         self.data_dir = Path(data_dir)
         self.log = log
         self.notify = notify or (lambda text: None)
+        # Position-aware, log-aware strategies (the LLM one) get wired up here.
+        if hasattr(self.strategy, "log") and self.strategy.log is None:
+            self.strategy.log = self.log
         self._alerted: str | None = None
         self.state = store.load(cfg.equity_usd)
         self.sz_decimals = broker.sz_decimals
