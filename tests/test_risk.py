@@ -109,3 +109,25 @@ def test_win_resets_streak():
     guard.record_close(state, 2, 2)
     assert state.consecutive_losses == 0
     assert state.wins == 1
+
+
+def test_day_guard_uses_marked_equity_and_recovers():
+    guard = Guard(cfg(daily_loss_limit_pct=3.0))
+    day1 = 1_767_225_600_000
+    day2 = 1_767_312_000_000
+    state = AccountState(equity=10_000, day_start_equity=10_000, day="2026-01-01")
+
+    # 10% unrealized loss trips a 3% limit without mutating realized state.equity.
+    assert guard.day_loss_pct(state, equity=9_000) == pytest.approx(10.0)
+    assert guard.blocked(state, day1, equity=9_000) == "daily-loss-limit"
+    assert state.equity == 10_000
+
+    # Recovery back inside the 3% limit clears the guard.
+    assert guard.day_loss_pct(state, equity=9_800) == pytest.approx(2.0)
+    assert guard.blocked(state, day1, equity=9_800) is None
+
+    # UTC day rollover anchors day_start_equity to marked equity while keeping realized equity.
+    guard.roll_day(state, day2, equity=9_000)
+    assert state.day_start_equity == 9_000
+    assert state.equity == 10_000
+    assert guard.blocked(state, day2, equity=9_000) is None

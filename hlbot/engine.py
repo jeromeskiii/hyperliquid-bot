@@ -54,7 +54,12 @@ class Engine:
     def kill_file(self) -> Path:
         return self.data_dir / "KILL"
 
-    def _alert(self, blocked: str | None) -> None:
+    def _marked_equity(self, mark: float | None) -> float:
+        if isinstance(self.broker, PaperBroker) and mark is not None:
+            return self.broker.equity(mark)
+        return self.state.equity
+
+    def _alert(self, blocked: str | None, mark: float | None = None) -> None:
         """Notify once per transition into a blocked state, not every poll."""
         if blocked == self._alerted:
             return
@@ -63,14 +68,16 @@ class Engine:
             return
         pos = self.state.position
         held = f"{pos.side.value} {pos.size}" if pos else "flat"
+        marked = self._marked_equity(mark)
         self.notify(
             f"hlbot {self.cfg.network}/{self.cfg.coin} {self.cfg.mode}: {blocked} | "
-            f"equity {self.state.equity:.2f} day_loss {self.guard.day_loss_pct(self.state):.2f}% "
+            f"equity {self.state.equity:.2f} day_loss {self.guard.day_loss_pct(self.state, marked):.2f}% "
             f"position {held}")
 
     def write_status(self, blocked: str | None, mark: float | None, error: str | None = None) -> None:
-        self._alert(blocked)
+        self._alert(blocked, mark)
         pos = self.state.position
+        marked = self._marked_equity(mark)
         payload = {
             "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "network": self.cfg.network, "mode": self.cfg.mode, "coin": self.cfg.coin,
@@ -81,7 +88,7 @@ class Engine:
                 "unrealized": round(pos.unrealized(mark), 2) if mark else None,
             },
             "blocked": blocked, "halted": self.state.halted_reason,
-            "day": self.state.day, "day_loss_pct": round(self.guard.day_loss_pct(self.state), 2),
+            "day": self.state.day, "day_loss_pct": round(self.guard.day_loss_pct(self.state, marked), 2),
             "trades": self.state.trades, "wins": self.state.wins, "losses": self.state.losses,
             "error": error,
         }
@@ -189,11 +196,11 @@ class Engine:
             self.log(f"restored loss streak {losses}")
         self._anchored_day = self.state.day
 
-    def _blocked(self, now_ms: int, manual: bool) -> str | None:
+    def _blocked(self, now_ms: int, manual: bool, mark: float | None = None) -> str | None:
         # Do not let Guard.blocked roll an unverified live day at current equity.
         if isinstance(self.broker, LiveBroker) and self._anchored_day != utc_day(now_ms):
             return ("manual-halt" if manual else self.state.halted_reason or "day-baseline-unavailable")
-        return self.guard.blocked(self.state, now_ms, manual)
+        return self.guard.blocked(self.state, now_ms, manual, self._marked_equity(mark))
 
     def _closed_fill_totals(self, pos: Position, mark: float) -> tuple[float, float, float, float] | None:
         """Realized PnL, size, average price and fee of the fills that closed ``pos``.
@@ -330,11 +337,11 @@ class Engine:
             # the exchange before the guard can permit an entry; roll_day
             # alone would re-baseline at the current (already-lost) equity.
             self._anchor_guards(now_ms)
-        if not isinstance(self.broker, LiveBroker):
-            self.guard.roll_day(self.state, now_ms)
-        manual = self.kill_file.exists()
-        blocked = self._blocked(now_ms, manual)
         mark = self._mark()
+        if not isinstance(self.broker, LiveBroker):
+            self.guard.roll_day(self.state, now_ms, self._marked_equity(mark))
+        manual = self.kill_file.exists()
+        blocked = self._blocked(now_ms, manual, mark)
 
         if isinstance(self.broker, LiveBroker):
             prior_equity = self.state.equity
@@ -343,9 +350,9 @@ class Engine:
             except Exception as error:
                 self.write_status(blocked, mark, f"equity read: {error}")
                 return "equity-error"
-            blocked = self._blocked(now_ms, manual)
+            blocked = self._blocked(now_ms, manual, mark)
             if self._check_live_closed(now_ms, mark, prior_equity):
-                blocked = self._blocked(now_ms, manual)
+                blocked = self._blocked(now_ms, manual, mark)
                 self.write_status(blocked, mark)
                 return "exchange-close"
 
@@ -381,7 +388,7 @@ class Engine:
                 if fill:
                     # The paper book has already applied and cleared the position.
                     self._after_close(fill.pnl, candle.ts)
-                    self.write_status(self._blocked(now_ms, manual), mark)
+                    self.write_status(self._blocked(now_ms, manual, mark), mark)
                     return f"exit:{fill.reason}"
             if is_new and self.state.position and not self.state.halted_reason:
                 # Live stops are exchange-side, so an opposite cross is the one
@@ -390,7 +397,7 @@ class Engine:
                 if signal.side is not None and signal.side is not self.state.position.side:
                     fill = self.broker.close(latest.ts, latest.close, ExitReason.SIGNAL.value)
                     self._after_close(fill.pnl, latest.ts)
-                    self.write_status(self._blocked(now_ms, manual), mark)
+                    self.write_status(self._blocked(now_ms, manual, mark), mark)
                     return f"exit:{fill.reason}"
         elif is_new:
             signal = self.strategy.evaluate(candles)
@@ -474,7 +481,7 @@ class Engine:
                     return f"open:{signal.side.value}"
             self.write_status(blocked, mark)
             return "flat"
-        self.write_status(blocked, mark)
+        self.write_status(self._blocked(now_ms, manual, mark), mark)
         return "hold"
 
     def _fresh(self, candle: Candle, now_ms: int) -> bool:

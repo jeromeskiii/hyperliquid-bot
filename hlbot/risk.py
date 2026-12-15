@@ -85,24 +85,26 @@ class Guard:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
 
-    def roll_day(self, state: AccountState, now_ms: int) -> None:
+    def roll_day(self, state: AccountState, now_ms: int, equity: float | None = None) -> None:
         day = utc_day(now_ms)
         if state.day != day:
             state.day = day
-            state.day_start_equity = state.equity
+            state.day_start_equity = state.equity if equity is None else equity
 
-    def day_loss_pct(self, state: AccountState) -> float:
+    def day_loss_pct(self, state: AccountState, equity: float | None = None) -> float:
         if state.day_start_equity <= 0:
             return 0.0
-        return max(0.0, (state.day_start_equity - state.equity) / state.day_start_equity * 100.0)
+        current = state.equity if equity is None else equity
+        return max(0.0, (state.day_start_equity - current) / state.day_start_equity * 100.0)
 
-    def blocked(self, state: AccountState, now_ms: int, manual_halt: bool = False) -> str | None:
+    def blocked(self, state: AccountState, now_ms: int, manual_halt: bool = False,
+                equity: float | None = None) -> str | None:
         if manual_halt:
             return "manual-halt"
         if state.halted_reason:
             return state.halted_reason
-        self.roll_day(state, now_ms)
-        if self.day_loss_pct(state) >= self.cfg.daily_loss_limit_pct:
+        self.roll_day(state, now_ms, equity)
+        if self.day_loss_pct(state, equity) >= self.cfg.daily_loss_limit_pct:
             return "daily-loss-limit"
         if state.cooldown_until and now_ms < state.cooldown_until:
             return "cooldown"

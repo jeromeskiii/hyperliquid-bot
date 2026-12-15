@@ -1202,3 +1202,52 @@ def test_ambiguous_orphan_trigger_cancellation_halts_and_preserves_protection(
     engine.strategy = FakeStrategy(side=Side.LONG)
     engine.step(now + INTERVAL_MS["15m"])
     assert not any(o[0] == "open" for o in orders)
+
+
+def test_paper_day_guard_marks_unrealized_loss_and_recovers(tmp_path):
+    now = 1_800_000_000_000
+    sent: list[str] = []
+    engine, broker, info = build(tmp_path, now, notify=sent.append,
+                                 daily_loss_limit_pct=3.0, max_notional_pct=100.0)
+    engine.state.day = utc_day(now)
+    engine.state.day_start_equity = 10_000.0
+    broker.open(Side.LONG, 100.0, info.last_ts, 100.0)
+    engine.state.position.stop = 1.0  # keep open during mark swings
+    engine.state.last_candle_ts = info.last_ts
+    realized_before = engine.state.equity
+
+    # 10% unrealized loss trips the 3% guard without altering realized equity.
+    info.mid = lambda coin: 90.0
+    assert engine.step(now) == "hold"
+    status = json.loads((tmp_path / "status.json").read_text())
+    assert status["blocked"] == "daily-loss-limit"
+    assert status["day_loss_pct"] >= 10.0
+    assert engine.state.equity == pytest.approx(realized_before)
+    assert engine._blocked(now, False, 90.0) == "daily-loss-limit"
+    assert len(sent) == 1 and "daily-loss-limit" in sent[0]
+
+    # Price recovery back inside 3% clears the guard.
+    info.mid = lambda coin: 99.0
+    assert engine.step(now) == "hold"
+    status = json.loads((tmp_path / "status.json").read_text())
+    assert status["blocked"] is None
+    assert status["day_loss_pct"] < 3.0
+    assert engine.state.equity == pytest.approx(realized_before)
+
+    # Crossing UTC midnight with unrealized gain anchors day_start_equity at marked equity;
+    # closing after a >3% intraday pullback then blocks a subsequent entry on the new day.
+    next_day = now + 86_400_000
+    info.last_ts = next_day - INTERVAL_MS["15m"]
+    engine.state.last_candle_ts = info.last_ts
+    info.mid = lambda coin: 110.0
+    assert engine.step(next_day) == "hold"
+    assert engine.state.day == utc_day(next_day)
+    assert engine.state.day_start_equity == pytest.approx(broker.equity(110.0))
+
+    broker.close(next_day, 105.0, "signal")
+    info.mid = lambda coin: 105.0
+    info.last_ts += INTERVAL_MS["15m"]
+    engine.strategy = FakeStrategy(side=Side.LONG)
+    assert engine.step(next_day + INTERVAL_MS["15m"]) == "flat"
+    assert engine.state.position is None
+    assert json.loads((tmp_path / "status.json").read_text())["blocked"] == "daily-loss-limit"

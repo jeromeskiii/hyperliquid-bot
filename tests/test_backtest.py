@@ -63,3 +63,88 @@ def test_backtest_halts_on_catastrophic_loss():
     candles = zigzag()
     result = Backtester(cfg(risk_per_trade_pct=10, max_leverage=10), 3).run(candles)
     assert result.halted in {None, "equity-exhausted", "daily-loss-limit"}
+
+
+def _scripted_backtest(day2_exit_price: float, record_blocks: list | None = None):
+    c = cfg(daily_loss_limit_pct=3.0, risk_per_trade_pct=100.0, max_leverage=2.0,
+            max_notional_pct=100.0, stop_atr=50.0, take_profit_r=0.0,
+            slippage_bps=0.0, taker_fee_bps=0.0, ema_fast=2, ema_slow=3,
+            trend_ema=3, atr_period=2)
+    bt = Backtester(c, 3)
+    w = bt.strategy.warmup()
+    day1_midnight = 1_767_225_600_000
+    day2_midnight = day1_midnight + 86_400_000
+
+    # Warmup bars on day 1, then:
+    # w: signal LONG -> enters at w+1 open (100)
+    # w+1: open 100 (entry)
+    # w+2: open 90 (10% unrealized loss -> guard must trip)
+    # w+3: open 99 (1% unrealized loss -> guard must recover)
+    # w+4: day 2 open 110 (unrealized gain rolled into day_start_equity = 11_000)
+    # w+5: day 2 open 105 (4.5% marked drawdown on day 2 -> guard trips)
+    # w+6: day 2 open day2_exit_price (opposite signal closes position)
+    # w+7: day 2 open day2_exit_price (new LONG signal: blocked if 105, allowed if 109)
+    # w+8: final close bar
+    prices_and_ts = (
+        [(day1_midnight + i * 900_000, 100.0) for i in range(w + 2)]
+        + [
+            (day1_midnight + (w + 2) * 900_000, 90.0),
+            (day1_midnight + (w + 3) * 900_000, 99.0),
+            (day2_midnight + 900_000, 110.0),
+            (day2_midnight + 2 * 900_000, 105.0),
+            (day2_midnight + 3 * 900_000, day2_exit_price),
+            (day2_midnight + 4 * 900_000, day2_exit_price),
+            (day2_midnight + 5 * 900_000, day2_exit_price),
+        ]
+    )
+    candles = [Candle(ts, px, px, px, px) for ts, px in prices_and_ts]
+
+    signals = {
+        w + 1: Signal(Side.LONG, "enter-1", 1.0),
+        w + 6: Signal(Side.SHORT, "exit-1", 1.0),
+        w + 7: Signal(Side.LONG, "enter-2", 1.0),
+    }
+
+    class ScriptedStrategy:
+        def warmup(self):
+            return w
+
+        def evaluate(self, history):
+            return signals.get(len(history), Signal(None, "none", 1.0))
+
+    bt.strategy = ScriptedStrategy()
+    if record_blocks is not None:
+        orig_blocked = bt.guard.blocked
+
+        def spy_blocked(state, now_ms, manual_halt=False, equity=None):
+            res = orig_blocked(state, now_ms, manual_halt, equity)
+            record_blocks.append((now_ms, equity, res))
+            return res
+
+        bt.guard.blocked = spy_blocked
+    return bt.run(candles), day1_midnight, day2_midnight, w
+
+
+def test_backtest_day_guard_tracks_marked_equity_blocks_and_recovers():
+    observed: list = []
+    result, day1, day2, w = _scripted_backtest(day2_exit_price=105.0, record_blocks=observed)
+
+    by_ts = {ts: (eq, blk) for ts, eq, blk in observed}
+    # At bar w+2 (open=90): 10% unrealized loss trips the 3% guard.
+    assert by_ts[day1 + (w + 2) * 900_000][0] == pytest.approx(9_000.0)
+    assert by_ts[day1 + (w + 2) * 900_000][1] == "daily-loss-limit"
+    # At bar w+3 (open=99): recovery inside 3% clears the guard.
+    assert by_ts[day1 + (w + 3) * 900_000][0] == pytest.approx(9_900.0)
+    assert by_ts[day1 + (w + 3) * 900_000][1] is None
+    # On day 2, rolling day_start_equity at marked 11_000 means closing at 105 (10_500)
+    # is a 4.55% day loss, blocking the second entry.
+    assert result.trades == 1
+    assert result.ending_equity == pytest.approx(10_500.0)
+
+
+def test_backtest_day_guard_allows_reentry_when_marked_loss_recovers():
+    # Negative control: after a 4.55% unrealized dip on day 2, recovery to 109 (0.9% loss)
+    # clears the guard so the second entry proceeds.
+    result, _, _, _ = _scripted_backtest(day2_exit_price=109.0)
+    assert result.trades == 2
+    assert result.ending_equity == pytest.approx(10_900.0)

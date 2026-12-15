@@ -78,8 +78,9 @@ class Backtester:
         # price it could not have had.
         for j in range(self.strategy.warmup(), len(candles) - 1):
             candle = candles[j]
-            self.guard.roll_day(state, candle.ts)
-            blocked = self.guard.blocked(state, candle.ts)
+            marked = broker.equity(candle.open)
+            self.guard.roll_day(state, candle.ts, marked)
+            blocked = self.guard.blocked(state, candle.ts, equity=marked)
 
             if pending is not None:
                 side = pending.side
