@@ -299,7 +299,12 @@ def _run(cfg: Config, args, data_dir: Path, store: StateStore) -> int:
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
-    log(f"equity={state.equity:.2f} position={state.position}")
+    if broker is None:
+        log(f"equity={state.equity:.2f} position={state.position}")
+    else:
+        # Live: state may be the config default until reconcile_start pulls
+        # the real balance from the exchange (first start) — label it as such.
+        log(f"pre-reconcile state: equity={state.equity:.2f} position={state.position}")
     try:
         engine.run(once=args.once)
     finally:
