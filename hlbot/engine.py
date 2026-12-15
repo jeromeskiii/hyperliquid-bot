@@ -40,6 +40,7 @@ class Engine:
         self.log = log
         self.notify = notify or (lambda text: None)
         self._alerted: str | None = None
+        self._anchored_day: str | None = None
         self.state = store.load(cfg.equity_usd)
         self.sz_decimals = broker.sz_decimals
         self.stopping = False
@@ -155,14 +156,14 @@ class Engine:
 
         A restart into a fresh state directory used to re-open the day's risk:
         the day baseline was the *current* equity, not the day's opening one.
+        The same held at the first step after UTC midnight, where roll_day
+        re-baselined at an equity that already included the day's losses. So
+        the exchange's day is established here whenever the stored one differs.
         """
         baseline = self.broker.guard_baseline(now_ms)
         if not baseline:
             return
-        day = utc_day(now_ms)
-        if self.state.day != day:
-            # roll_day will re-baseline at the next step; nothing to compare.
-            return
+        self.state.day = utc_day(now_ms)
         if abs(self.state.day_start_equity - baseline["day_open"]) > 0.01:
             self.log(f"day baseline re-anchored {self.state.day_start_equity:.2f} "
                      f"-> {baseline['day_open']:.2f}")
@@ -182,6 +183,13 @@ class Engine:
                 self.log(f"restored loss streak {losses}: cooldown already spent")
         elif losses:
             self.log(f"restored loss streak {losses}")
+        self._anchored_day = self.state.day
+
+    def _blocked(self, now_ms: int, manual: bool) -> str | None:
+        # Do not let Guard.blocked roll an unverified live day at current equity.
+        if isinstance(self.broker, LiveBroker) and self._anchored_day != utc_day(now_ms):
+            return ("manual-halt" if manual else self.state.halted_reason or "day-baseline-unavailable")
+        return self.guard.blocked(self.state, now_ms, manual)
 
     def _closed_fill_totals(self, pos: Position, mark: float) -> tuple[float, float, float, float] | None:
         """Realized PnL, size, average price and fee of the fills that closed ``pos``.
@@ -291,9 +299,15 @@ class Engine:
     # -- one iteration ---------------------------------------------------
     def step(self, now_ms: int | None = None) -> str:
         now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        self.guard.roll_day(self.state, now_ms)
+        if isinstance(self.broker, LiveBroker) and self._anchored_day != utc_day(now_ms):
+            # A fresh or rolled-over day must anchor its opening equity from
+            # the exchange before the guard can permit an entry; roll_day
+            # alone would re-baseline at the current (already-lost) equity.
+            self._anchor_guards(now_ms)
+        if not isinstance(self.broker, LiveBroker):
+            self.guard.roll_day(self.state, now_ms)
         manual = self.kill_file.exists()
-        blocked = self.guard.blocked(self.state, now_ms, manual)
+        blocked = self._blocked(now_ms, manual)
         mark = self._mark()
 
         if isinstance(self.broker, LiveBroker):
@@ -303,9 +317,9 @@ class Engine:
             except Exception as error:
                 self.write_status(blocked, mark, f"equity read: {error}")
                 return "equity-error"
-            blocked = self.guard.blocked(self.state, now_ms, manual)
+            blocked = self._blocked(now_ms, manual)
             if self._check_live_closed(now_ms, mark, prior_equity):
-                blocked = self.guard.blocked(self.state, now_ms, manual)
+                blocked = self._blocked(now_ms, manual)
                 self.write_status(blocked, mark)
                 return "exchange-close"
 
@@ -341,7 +355,7 @@ class Engine:
                 if fill:
                     # The paper book has already applied and cleared the position.
                     self._after_close(fill.pnl, candle.ts)
-                    self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
+                    self.write_status(self._blocked(now_ms, manual), mark)
                     return f"exit:{fill.reason}"
             if is_new and self.state.position:
                 # Live stops are exchange-side, so an opposite cross is the one
@@ -350,7 +364,7 @@ class Engine:
                 if signal.side is not None and signal.side is not self.state.position.side:
                     fill = self.broker.close(latest.ts, latest.close, ExitReason.SIGNAL.value)
                     self._after_close(fill.pnl, latest.ts)
-                    self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
+                    self.write_status(self._blocked(now_ms, manual), mark)
                     return f"exit:{fill.reason}"
         elif is_new:
             signal = self.strategy.evaluate(candles)
@@ -405,7 +419,7 @@ class Engine:
                                     self.store.save(self.state)
                                     raise BrokerError(self.state.halted_reason) from error
                                 if self._check_live_closed(now_ms, mark, self.state.equity):
-                                    self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
+                                    self.write_status(self._blocked(now_ms, manual), mark)
                                     return "exchange-close"
                                 self.state.halted_reason = "trigger placement uncertain: exchange state unreadable"
                                 self.store.save(self.state)
@@ -471,7 +485,7 @@ class Engine:
                 except (ApiError, BrokerError) as error:
                     self.log(f"error: {error}")
                     now = int(time.time() * 1000)
-                    self.write_status(self.guard.blocked(self.state, now, self.kill_file.exists()),
+                    self.write_status(self._blocked(now, self.kill_file.exists()),
                                       None, str(error))
                     self.store.save(self.state)
                 if once:

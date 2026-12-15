@@ -203,10 +203,13 @@ every five minutes). It exits 2 and alerts when `status.json` is older than
 once per limit. Load it with the bot and unload both together.
 
 State is in `data/<network>/<coin>/state.json`. Back it up; deleting it loses the
-day guard and the bot adopts the exchange position on the next start. The day's
-opening equity and the trailing loss run are also re-read from the exchange on a
-live start (`portfolio` history and fills), so starting on a fresh state
-directory cannot silently reset the day limit or the cooldown streak.
+day guard and the bot adopts the exchange position on the next start. The UTC
+day, opening equity, and trailing loss run are anchored from the exchange
+(`portfolio` history and fills) on live start and on every UTC day rollover
+before any entry decision, so starting on a fresh state directory or crossing
+UTC midnight cannot reset the day limit at current equity. If exchange
+portfolio history is unavailable, live entries are blocked
+(`day-baseline-unavailable`) until a later poll anchors the day.
 
 A launchd template lives in `deploy/com.hlbot.plist.template`; `run-hlbot.sh`
 caffeinates the Mac and waits for the checkout to appear, so a volume that
@@ -245,6 +248,12 @@ exchange position, and the exchange-side stop keeps working while it is down.
   current hourly funding rate across each bar; historical funding, queueing,
   partial fills and liquidity are not modeled. Recheck the strategy with
   historical funding and exchange-side testnet fills before sizing live.
+- **Medium — exchange day-open baseline is approximate.** `guard_baseline`
+  reads Hyperliquid's `portfolio` `"day"` bucket (`accountValueHistory`), which
+  samples roughly hourly and includes deposits/withdrawals alongside trading
+  PnL. Changing `LiveBroker.guard_baseline` was out of scope for this engine
+  fix; follow up by reconciling `user_non_funding_ledger_updates` or exact
+  midnight snapshots if strict transfer-adjusted day baselines are needed.
 - **High — no testnet validation of these changes.** Tests use fake exchange
   responses, and the cross-check uses public candles only. Exercise filled,
   rejected and delayed order responses on testnet before live deployment.
@@ -253,9 +262,11 @@ exchange position, and the exchange-side stop keeps working while it is down.
   leaves the machine.
 - The bot is a taker. Fees and slippage are charged on every fill.
 - The daily loss and consecutive-loss guards are evaluated on realized and
-  marked equity. A gap can exceed the daily limit before the next poll. On a
-  live start both are re-seated from the exchange, but the day baseline is a
-  once-an-hour portfolio sample, so it can be up to an hour off.
+  marked equity. A gap can exceed the daily limit before the next poll. In live
+  mode both are anchored from the exchange on start and on UTC day rollover
+  (blocking entries as `day-baseline-unavailable` until available), though the
+  day baseline is a once-an-hour portfolio sample, so it can be up to an hour
+  off.
 - Exits are checked once per closed candle in paper/backtest. The live path relies
   on exchange trigger orders, which fire intrabar.
 - Stops are market triggers: fast moves can fill worse than the trigger.

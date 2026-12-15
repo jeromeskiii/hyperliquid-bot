@@ -185,6 +185,8 @@ def test_live_day_guard_uses_refreshed_exchange_equity(tmp_path, monkeypatch,
     c = cfg(daily_loss_limit_pct=3)
     info = Info(now - INTERVAL_MS["15m"])
     broker = LiveBroker(c, info, object(), "synthetic-address", 5)
+    broker.guard_baseline = lambda ts: {"day_open": 10_000.0, "trailing_losses": 0,
+                                        "last_loss_ms": 0}
     engine = Engine(c, info, broker, StateStore(tmp_path / "state.json"),
                     FakeStrategy(), Guard(c), tmp_path, lambda message: None)
     engine.state.day = utc_day(now)
@@ -486,6 +488,170 @@ def test_restart_keeps_a_spent_cooldown_spent(tmp_path, monkeypatch):
     assert engine.guard.blocked(engine.state, now) is None
 
 
+def _live_engine_with_day_open(tmp_path, monkeypatch, account_value: str, day_open: str,
+                               orders: list | None = None):
+    """A LiveBroker over an account worth ``account_value`` whose exchange
+    portfolio history opened the UTC day at ``day_open``. Market orders are
+    recorded in ``orders`` so a blocking test can assert none were sent.
+    """
+    from hlbot.broker import LiveBroker
+
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+    orders = [] if orders is None else orders
+
+    class Ex:
+        def __init__(self, *a, **k): pass
+        def update_leverage(self, *a, **k): pass
+        def market_open(self, coin, is_buy, size, price, slippage):
+            orders.append(("open", coin, is_buy, size, price))
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": str(size), "avgPx": str(price)}}]}}}
+        def order(self, coin, is_buy, size, price, order_type, reduce_only=False):
+            orders.append(("trigger", order_type["trigger"]["tpsl"]))
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"resting": {"oid": 7}}]}}}
+        def cancel(self, *a, **k): pass
+        def market_close(self, coin, sz=None):
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": str(sz), "avgPx": "100"}}]}}}
+
+    class Info(FakeInfo):
+        def user_abstraction(self, address): return "default"
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": account_value}}
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, day_open],
+                                                     [now, account_value]],
+                             "pnlHistory": [[midnight - 3_600_000, "0.0"]]}]]
+        def user_fills(self, address): return []
+        def frontend_open_orders(self, address): return []
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    c = cfg(daily_loss_limit_pct=3)
+    info = Info(now - INTERVAL_MS["15m"])
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    engine = Engine(c, info, broker, StateStore(tmp_path / "state.json"),
+                    FakeStrategy(), Guard(c), tmp_path, lambda message: None)
+    return engine, now, orders
+
+
+def test_first_start_anchors_exchange_day_open_and_blocks_entry(tmp_path, monkeypatch):
+    # 100 -> 90 against a 3% limit: the exchange says the day opened at 100,
+    # so it is already past the limit. Baselining a fresh state at the current
+    # equity (the old first-start default) hid the loss and let a fake order
+    # through.
+    engine, now, orders = _live_engine_with_day_open(tmp_path, monkeypatch, "90", "100.0")
+    assert engine.state.day == ""
+
+    engine.reconcile_start(now)
+    assert engine.state.day == utc_day(now)
+    assert engine.state.day_start_equity == pytest.approx(100.0)
+    assert engine.guard.blocked(engine.state, now) == "daily-loss-limit"
+
+    assert engine.step(now) == "flat"
+    assert engine.state.position is None
+    assert orders == []
+    assert json.loads((tmp_path / "status.json").read_text())["blocked"] == "daily-loss-limit"
+
+
+def test_day_rollover_anchors_exchange_day_open_and_blocks_entry(tmp_path, monkeypatch):
+    # Running across UTC midnight: yesterday's last equity (90) coincides with
+    # today's, but the exchange day opened at 95, so the day is 5.3% down.
+    # roll_day alone would re-baseline at 90, read the day as flat and trade.
+    engine, now, orders = _live_engine_with_day_open(tmp_path, monkeypatch, "90", "95.0")
+    engine.state.day = utc_day(now - 86_400_000)
+    engine.state.day_start_equity = 100.0
+    engine.state.equity = 90.0
+
+    assert engine.step(now) == "flat"
+    assert engine.state.day == utc_day(now)
+    assert engine.state.day_start_equity == pytest.approx(95.0)
+    assert engine.state.position is None
+    assert orders == []
+    assert json.loads((tmp_path / "status.json").read_text())["blocked"] == "daily-loss-limit"
+
+
+def test_first_start_under_the_day_limit_still_enters(tmp_path, monkeypatch):
+    # Negative control: 100 -> 99 is inside the 3% limit, so anchoring the day
+    # from the exchange must not blanket-block entries.
+    engine, now, orders = _live_engine_with_day_open(tmp_path, monkeypatch, "99", "100.0")
+    engine.reconcile_start(now)
+    assert engine.state.day_start_equity == pytest.approx(100.0)
+
+    assert engine.step(now) == "open:long"
+    assert engine.state.position is not None
+    assert orders and orders[0][0] == "open"
+
+
+def test_day_rollover_under_the_day_limit_still_enters(tmp_path, monkeypatch):
+    # Negative control for the rollover path: a 1% day loss is allowed through.
+    engine, now, orders = _live_engine_with_day_open(tmp_path, monkeypatch, "99", "100.0")
+    engine.state.day = utc_day(now - 86_400_000)
+    engine.state.day_start_equity = 100.0
+    engine.state.equity = 100.0
+
+    assert engine.step(now) == "open:long"
+    assert engine.state.day == utc_day(now)
+    assert engine.state.day_start_equity == pytest.approx(100.0)
+    assert orders and orders[0][0] == "open"
+
+
+@pytest.mark.parametrize("saved_day", ["", "yesterday", "today"])
+def test_unavailable_exchange_day_baseline_blocks_until_retry(tmp_path, monkeypatch, saved_day):
+    engine, now, orders = _live_engine_with_day_open(tmp_path, monkeypatch, "99", "100.0")
+    if saved_day:
+        engine.state.day = utc_day(now if saved_day == "today" else now - 86_400_000)
+        engine.state.day_start_equity = 99.0
+    original_portfolio = engine.info.portfolio
+    engine.info.portfolio = lambda address: (_ for _ in ()).throw(OSError("portfolio unavailable"))
+
+    engine.reconcile_start(now)
+    assert engine.step(now) == "flat"
+    assert engine.state.day == (utc_day(now) if saved_day == "today" else
+                                utc_day(now - 86_400_000) if saved_day else "")
+    assert engine.state.day_start_equity == pytest.approx(99.0)
+    assert engine.state.position is None
+    assert orders == []
+    assert json.loads((tmp_path / "status.json").read_text())["blocked"] == "day-baseline-unavailable"
+
+    # A later poll with portfolio history restored re-anchors before entry.
+    engine.info.portfolio = original_portfolio
+    engine.info.last_ts += INTERVAL_MS["15m"]
+    engine.strategy = FakeStrategy()
+    assert engine.step(now + INTERVAL_MS["15m"]) == "open:long"
+    assert engine.state.day == utc_day(now)
+    assert engine.state.day_start_equity == pytest.approx(100.0)
+    assert orders and orders[0][0] == "open"
+
+
+def test_unavailable_baseline_does_not_block_an_already_anchored_day(tmp_path, monkeypatch):
+    engine, now, orders = _live_engine_with_day_open(tmp_path, monkeypatch, "99", "100.0")
+    engine.reconcile_start(now)
+    engine.info.portfolio = lambda address: (_ for _ in ()).throw(OSError("portfolio unavailable"))
+
+    assert engine.step(now) == "open:long"
+    assert engine.state.day_start_equity == pytest.approx(100.0)
+    assert orders and orders[0][0] == "open"
+
+
+def test_recovered_baseline_still_enforces_day_loss(tmp_path, monkeypatch):
+    engine, now, orders = _live_engine_with_day_open(tmp_path, monkeypatch, "90", "100.0")
+    portfolio = engine.info.portfolio
+    engine.info.portfolio = lambda address: None
+    engine.reconcile_start(now)
+    assert engine.step(now) == "flat"
+    assert orders == []
+
+    engine.info.portfolio = portfolio
+    engine.info.last_ts += INTERVAL_MS["15m"]
+    engine.strategy = FakeStrategy()
+    assert engine.step(now + INTERVAL_MS["15m"]) == "flat"
+    assert engine.state.day_start_equity == pytest.approx(100.0)
+    assert orders == []
+    assert json.loads((tmp_path / "status.json").read_text())["blocked"] == "daily-loss-limit"
+
+
 def test_funding_is_prorated_to_the_bar_length(tmp_path):
     # 15m bars: one hour is four bars, so a 4bps/h rate costs 1bp per bar.
     now = 1_800_000_000_000
@@ -548,6 +714,8 @@ def _live_broker_for_entry(tmp_path, monkeypatch, orders):
     c = cfg(close_on_exit=True)
     info = Info(now - INTERVAL_MS["15m"])
     broker = LiveBroker(c, info, object(), "0xabc", 2)
+    broker.guard_baseline = lambda ts: {"day_open": 1000.0, "trailing_losses": 0,
+                                        "last_loss_ms": 0}
     engine = Engine(c, info, broker, StateStore(tmp_path / "state.json"),
                     FakeStrategy(), Guard(c), tmp_path, lambda message: None)
     engine.state.equity = 1000.0
