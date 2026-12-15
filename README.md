@@ -264,9 +264,13 @@ exchange position, and the exchange-side stop keeps working while it is down.
   `recover_triggers` was out of scope for the engine halt fix; follow up by
   validating trigger order size and closing side against the exchange position
   and halting on partial-size protection.
-- **High — no testnet validation of these changes.** Tests use fake exchange
-  responses, and the cross-check uses public candles only. Exercise filled,
-  rejected and delayed order responses on testnet before live deployment.
+- **High — no testnet exchange-fill validation of these live paths.** Tests use
+  fake exchange responses, and the cross-check uses public candles only (an
+  evidence gap, not a claim that testnet will fail). On a separate, authorized
+  testnet wallet, exercise filled, rejected, delayed, partial, restart (with
+  and without resting stops, fresh start and UTC day rollover), and
+  trigger-cancellation (stop-fill and target-fill orphan cleanup) scenarios
+  before considering funded use.
 
 - Signing happens locally through the official `hyperliquid-python-sdk`; no key
   leaves the machine.
