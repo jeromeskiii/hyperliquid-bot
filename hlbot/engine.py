@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import asdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -196,10 +197,12 @@ class Engine:
             (f for f in fills
              if f.get("coin") == self.cfg.coin
              and int(f.get("time", 0)) >= pos.opened_ts
-             and str(f.get("dir", "")).startswith("Close")),
+             and f.get("dir") == ("Close Long" if pos.side is Side.LONG else "Close Short")),
             key=lambda f: int(f["time"]), reverse=True)
-        known = {oid for oid in (self.broker.stop_oid, self.broker.tp_oid) if oid is not None}
-        if known and any(f.get("oid") is not None for f in closed):
+        pending = self.state.pending_close or {}
+        known = {oid for oid in (pending.get("stop_oid", self.broker.stop_oid),
+                                 pending.get("tp_oid", self.broker.tp_oid)) if oid is not None}
+        if known:
             # A later manual trade on the same coin can be newer than this
             # position's exit. Prefer the known exchange trigger order IDs.
             known_ids = {str(oid) for oid in known}
@@ -222,7 +225,7 @@ class Engine:
         return pnl - fee, got, (notional / got if notional else mark), fee
 
     def _check_live_closed(self, now_ms: int, mark: float, prior_equity: float) -> bool:
-        if not isinstance(self.broker, LiveBroker) or not self.state.position:
+        if not isinstance(self.broker, LiveBroker) or not (self.state.position or self.state.pending_close):
             return False
         try:
             exchange_pos = self.broker.reconcile()
@@ -230,16 +233,21 @@ class Engine:
             self.log(f"warn: reconcile failed: {error}")
             return False
         if exchange_pos is not None:
+            if self.state.pending_close:
+                self.state.halted_reason = "pending close conflicts with exchange position; inspect"
+                self.store.save(self.state)
+                return True
             return False
-        # The exchange-side stop or take-profit fired. Realized PnL is read from
-        # the account delta, not guessed from the candle.
+        # Only complete exchange fill records may update realized PnL.
         pos = self.state.position
+        if pos is None:
+            raw = dict(self.state.pending_close["position"])
+            raw["side"] = Side(raw["side"])
+            pos = Position(**raw)
         try:
             equity = self.broker.account_equity()
         except Exception:
             equity = self.state.equity
-        pnl = equity - prior_equity
-        px, sz, fee = mark, pos.size, 0.0
         # Prefer the exchange fill records: closedPnl and fee are exact and not
         # polluted by deposits or funding.
         try:
@@ -252,6 +260,15 @@ class Engine:
             # An equity delta includes funding/deposits and cannot substitute
             # for a complete set of exchange fills. Do not re-enter automatically.
             self.state.halted_reason = "exchange close fills missing or incomplete; inspect"
+            if self.state.pending_close is None:
+                self.state.pending_close = {
+                    "position": asdict(pos), "stop_oid": self.broker.stop_oid,
+                    "tp_oid": self.broker.tp_oid,
+                }
+            self.state.position = None
+            self.state.equity = equity
+            self.store.save(self.state)
+            return True
         self.state.equity = equity
         if pos.side is Side.LONG:
             reason = (ExitReason.STOP.value if mark <= pos.stop
@@ -266,6 +283,7 @@ class Engine:
         self.state.fills.append(Fill(now_ms, pos.side, sz, px, fee, reason, pnl))
         self.state.fees_paid += fee
         self.state.position = None
+        self.state.pending_close = None
         self.broker.stop_oid = self.broker.tp_oid = None
         self._after_close(pnl, now_ms)
         return True

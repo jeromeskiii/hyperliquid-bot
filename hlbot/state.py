@@ -34,6 +34,7 @@ def state_to_dict(state: AccountState) -> dict:
         "day": state.day, "day_start_equity": state.day_start_equity,
         "halted_reason": state.halted_reason, "last_candle_ts": state.last_candle_ts,
         "fills": [_fill_to_dict(f) for f in state.fills[-200:]],
+        "pending_close": state.pending_close,
     }
 
 
@@ -52,6 +53,7 @@ def state_from_dict(raw: dict) -> AccountState:
         day_start_equity=float(raw.get("day_start_equity", 0.0)),
         halted_reason=raw.get("halted_reason"), last_candle_ts=int(raw.get("last_candle_ts", 0)),
         fills=[_fill_from_dict(f) for f in raw.get("fills", [])],
+        pending_close=raw.get("pending_close"),
     )
 
 

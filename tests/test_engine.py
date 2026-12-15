@@ -753,3 +753,34 @@ def test_missing_exchange_close_fills_halts_new_entries(tmp_path, monkeypatch):
     assert engine.state.position is None
     assert engine.state.halted_reason == "exchange close fills missing or incomplete; inspect"
     assert engine.guard.blocked(engine.state, now) == engine.state.halted_reason
+    assert engine.state.trades == 0
+    assert engine.state.realized_pnl == 0
+    assert engine.state.pending_close is not None
+    engine.store.save(engine.state)
+    assert engine.store.load(1000).pending_close == engine.state.pending_close
+    engine.state = engine.store.load(1000)
+    broker.attach(engine.state)
+    broker.stop_oid = broker.tp_oid = None
+
+    engine.info.user_fills = lambda address: [
+        {"coin": "BTC", "time": now, "dir": "Close Long", "oid": 77,
+         "sz": "1", "px": "101", "fee": "0.01", "closedPnl": "1"},
+        {"coin": "BTC", "time": now - 1_000, "dir": "Close Long", "oid": 42,
+         "sz": "1", "px": "99", "fee": "0.01", "closedPnl": "-1"}]
+    assert engine.step(now + 1000) == "exchange-close"
+    assert engine.state.pending_close is None
+    assert engine.state.realized_pnl == pytest.approx(-1.01)
+    assert engine.state.trades == 1
+    assert engine.state.halted_reason  # recovery must not automatically resume trading
+
+
+@pytest.mark.parametrize("oid,direction", [(None, "Close Long"), (42, "Close Short")])
+def test_close_fill_requires_known_order_and_matching_side(tmp_path, monkeypatch, oid, direction):
+    from hlbot.models import Position
+
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, [])
+    broker.stop_oid = 42
+    engine.info.user_fills = lambda address: [
+        {"coin": "BTC", "time": now, "dir": direction, "oid": oid,
+         "sz": "1", "px": "99", "fee": "0.01", "closedPnl": "-1"}]
+    assert engine._closed_fill_totals(Position(Side.LONG, 1, 100, 99), 100) is None

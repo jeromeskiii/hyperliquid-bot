@@ -238,7 +238,9 @@ exchange position, and the exchange-side stop keeps working while it is down.
 - **High — manual or partial closes remain hard to attribute.** Known trigger
   order IDs are preferred, otherwise only the newest order ID is considered.
   A manual close without a known ID or truncated fill history may halt entries.
-  Add persistent order IDs and paginated exchange history before auto-recovery.
+  Pending closes now persist their trigger IDs and retry complete fill matching.
+  Add paginated exchange history and persistent IDs for all entry/exit orders
+  before enabling automatic recovery of arbitrary manual or partial trades.
 - **Medium — funding and backtests remain estimates.** Paper applies the
   current hourly funding rate across each bar; historical funding, queueing,
   partial fills and liquidity are not modeled. Recheck the strategy with
@@ -267,7 +269,11 @@ exchange position, and the exchange-side stop keeps working while it is down.
   placement warns when a level lands on the wrong side.
 - A close can split into several IOC fills. The bot sums complete close fills,
   preferring the known trigger order ID. If history is incomplete, it halts
-  entries for inspection rather than treating the equity delta as exact PnL.
+  entries and saves `pending_close` in state rather than booking an equity
+  delta as trade PnL. Later polls retry matching; a successful match books the
+  close once and clears `pending_close`, but leaves the halt for review. The
+  saved trigger IDs survive restart. Known IDs and close direction must match.
+  Back up the state file before inspection; do not delete a pending close.
 - One process per state directory, enforced by a directory lock. The lock is
   advisory and per-host; it cannot see a second host trading the same account.
 - Hyperliquid minimum order value is $10; orders below `min_notional_usd` are

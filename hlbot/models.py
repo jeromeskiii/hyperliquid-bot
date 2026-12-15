@@ -90,3 +90,4 @@ class AccountState:
     halted_reason: str | None = None
     last_candle_ts: int = 0
     fills: list[Fill] = field(default_factory=list)
+    pending_close: dict | None = None
