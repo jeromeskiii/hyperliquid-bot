@@ -59,6 +59,46 @@ def test_funding_is_prorated_to_the_bar_length():
     assert Backtester(cfg(interval="1h"), 3, 0.0).funding == 0.0
 
 
+def test_historical_funding_spike_is_applied_per_bar():
+    """A flat-price long that survives zero funding dies on a real spike."""
+    c = cfg(interval="1h", risk_per_trade_pct=100.0, max_leverage=5.0,
+            max_notional_pct=100.0, stop_atr=50.0, take_profit_r=0.0,
+            slippage_bps=0.0, taker_fee_bps=0.0, ema_fast=2, ema_slow=3,
+            trend_ema=3, atr_period=2, require_trend_filter=False)
+    bt = Backtester(c, 3)
+    w = bt.strategy.warmup()
+    # Flat market: signal long once, hold to the end.
+    candles = [Candle(i * 3_600_000, 100.0, 100.0, 100.0, 100.0) for i in range(w + 20)]
+    signals = {w + 1: Signal(Side.LONG, "enter", 1.0)}
+
+    class HoldLong:
+        def warmup(self):
+            return w
+
+        def evaluate(self, history):
+            return signals.get(len(history), Signal(None, "none", 1.0))
+
+    rates = [0.0] * len(candles)
+    for i in range(w + 2, len(candles)):
+        rates[i] = 0.02  # 2% of notional per hour while long
+
+    bt.strategy = HoldLong()
+    zero = Backtester(c, 3, 0.0)
+    zero.strategy = HoldLong()
+    flat = zero.run(candles)
+    spiked_bt = Backtester(c, 3, funding_per_bar=rates)
+    spiked_bt.strategy = HoldLong()
+    spiked = spiked_bt.run(candles)
+    assert flat.ending_equity == pytest.approx(flat.starting_equity)
+    assert spiked.ending_equity < flat.ending_equity
+    assert spiked.ending_equity < spiked.starting_equity
+
+
+def test_funding_per_bar_length_must_match():
+    with pytest.raises(ValueError, match="funding_per_bar"):
+        Backtester(cfg(), 3, funding_per_bar=[0.0]).run(zigzag(100))
+
+
 def test_backtest_halts_on_catastrophic_loss():
     candles = zigzag()
     result = Backtester(cfg(risk_per_trade_pct=10, max_leverage=10), 3).run(candles)

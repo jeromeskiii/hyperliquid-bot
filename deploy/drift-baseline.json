@@ -1,0 +1,28 @@
+{
+  "trades_tol": 0.3,
+  "win_rate_tol_pp": 5.0,
+  "checks": [
+    {
+      "coin": "BTC",
+      "interval": "15m",
+      "days": 90,
+      "trades": 186,
+      "win_rate_pct": 27.42
+    },
+    {
+      "coin": "ETH",
+      "interval": "15m",
+      "days": 90,
+      "trades": 209,
+      "win_rate_pct": 22.01
+    },
+    {
+      "coin": "SOL",
+      "interval": "15m",
+      "days": 90,
+      "trades": 198,
+      "win_rate_pct": 26.77
+    }
+  ],
+  "note": "Seeded from HL 15m history; --allow-partial may apply when live window < 90d."
+}

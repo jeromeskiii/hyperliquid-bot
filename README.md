@@ -37,9 +37,13 @@ hlbot/risk.py        stop-based sizing, rounding, day/cooldown guards
 hlbot/broker.py      PaperBroker and signed LiveBroker
 hlbot/engine.py      loop, exits-first, reconciliation, status file
 hlbot/backtest.py    deterministic historical simulation
+hlbot/history.py     SQLite candle/funding cache (incremental info fetch)
+hlbot/sweep.py       walk-forward grid: PF distribution across windows
+hlbot/journal.py     append-only trade CSV (entry/exit/R/guard/funding)
+hlbot/drift.py       baseline backtest bands for weekly CI alerts
 hlbot/state.py       atomic JSON state, directory lock
 hlbot/alert.py       webhook alerts for guard trips and a silent loop
-hlbot/cli.py         init / doctor / account / transfer / backtest / run / status / halt / resume / heartbeat
+hlbot/cli.py         init / doctor / account / transfer / backtest / sweep / drift / journal / run / status / halt / resume / heartbeat
 ```
 
 ## Install
@@ -98,21 +102,88 @@ Paper state lives in `data/<network>/<coin>/`. Paper equity starts at
 
 ```sh
 .venv/bin/hlbot backtest --days 90 --interval 1h
-.venv/bin/hlbot backtest --days 30 --interval 15m --funding-bps-hour 0.125 --csv curve.csv
+.venv/bin/hlbot backtest --days 30 --interval 15m --csv curve.csv
+.venv/bin/hlbot backtest --days 365 --interval 1h   # fails unless cache covers it
+.venv/bin/hlbot backtest --days 30 --interval 15m --funding-bps-hour 0.125  # constant override
 ```
 
 Reports return, buy-and-hold comparison, max drawdown, win rate, profit factor,
-expectancy in R, fees and an annualized Sharpe. Funding is an optional constant
-estimate, not historical funding; `--funding-bps-hour` is an hourly rate and each
-bar pays only its share of the hour. A bar that opens past the stop fills at the
-open, not at the stop price, the same way the exchange would. What is still
-optimistic: orders are assumed filled, queue position and partial fills are not
-modelled, and a limit is filled the moment it is touched.
+expectancy in R, fees and an annualized Sharpe. By default each bar pays the
+real Hyperliquid `fundingHistory` rate for that hour (sub-hour bars are
+prorated; multi-hour bars sum settlements inside the bar). Pass
+`--funding-bps-hour` only when you want a constant what-if override.
 
-The info API returns at most 5000 candles per request, so a `--days` window
-longer than that truncates from the start: 90 days of 5m is really the last
-~17 days. Read the `candles` field before believing a window. One run is one
-sample; vary the timeframe and funding and see whether anything survives.
+Candles and funding are cached in `data/history.sqlite` with incremental
+fetch. The info API only exposes the most recent ~5000 candles per interval
+live; older bars survive in the cache from earlier runs. If `--days` asks for
+more history than cache+API can cover, the command fails instead of silently
+truncating — use `--allow-partial` only when you deliberately accept a shorter
+window. A bar that opens past the stop fills at the open, not at the stop
+price, the same way the exchange would. What is still optimistic: orders are
+assumed filled, void position and partial fills are not modelled, and a limit
+is filled the moment it is touched. One run is one sample — use `sweep` when
+you need the distribution, not a single PF.
+
+## Journal
+
+Paper and live runs append every closed trade to `data/<network>/<coin>/journal.csv`
+(entry/exit, R, guard state at entry, funding paid). Backtests can write the same
+schema with `--journal` so a month of paper can be diffed against a matching
+window — that drift is the metric that matters.
+
+```sh
+.venv/bin/hlbot run --once          # appends to data/.../journal.csv on closes
+.venv/bin/hlbot journal             # summary: trades, PF, sum R, funding paid
+.venv/bin/hlbot backtest --days 30 --interval 15m --journal bt-journal.csv
+```
+
+## Multi-coin
+
+One process can round-robin several coins (still one position per coin, same
+`risk_per_trade_pct` per entry). More coins → more trades per month without
+raising size per trade; portfolio exposure still stacks, so keep an eye on
+notional.
+
+```toml
+coin = "BTC"
+coins = ["BTC", "ETH", "SOL"]
+```
+
+```sh
+.venv/bin/hlbot run --coins BTC ETH SOL
+.venv/bin/hlbot heartbeat --coins BTC ETH SOL
+```
+
+With multiple coins, state lives under `data/<network>/<coin>/` (or
+`<data-dir>/<coin>/` when `--data-dir` is set). Single-coin `--data-dir` keeps
+the old layout where the override *is* the state directory.
+
+## Weekly drift CI
+
+`.github/workflows/weekly-backtest.yml` runs `hlbot drift` every Monday against
+`deploy/drift-baseline.json`. If trade count (±30%) or win rate (±5pp) leaves
+the band it exits 2 and POSTs via `HL_ALERT_WEBHOOK` (same ntfy/Slack path as
+heartbeat). Set the repo secret and tune the baseline after a strategy change:
+
+```sh
+.venv/bin/hlbot drift --baseline deploy/drift-baseline.json --allow-partial --notify
+```
+
+## Sweep (walk-forward)
+
+```sh
+.venv/bin/hlbot sweep --days 180 --windows 6 --coin SOL
+.venv/bin/hlbot sweep --days 180 --windows 6 --intervals 1h 4h \
+    --stop-atr 1.5 2 3 --take-profit-r 1 2 --trend-ema 0 200 --json sweep.json
+```
+
+Runs a grid of `stop_atr × take_profit_r × trend_ema × interval` over
+non-overlapping calendar windows and prints the **distribution** of profit
+factor (p25 / median / p75 / min / max / range / fraction of windows with PF>1).
+Cells are sorted by median PF and `%PF>1`, never by the best window — the
+cross-check finding that stop-3 ATR can read 0.915 in one engine and 0.610 in
+another is exactly the instability this table is meant to surface. `trend-ema 0`
+disables the trend filter. Uses the same candle/funding cache as `backtest`.
 
 ## Testnet
 
@@ -230,6 +301,8 @@ exchange position, and the exchange-side stop keeps working while it is down.
 
 ## Safety model and limits
 
+Medium findings MED-1..MED-3 are documented in `docs/remediation-report.md` with acceptance tests in `tests/test_engine.py` / `tests/test_live_broker.py`.
+
 ### Remaining risks / known limitations
 
 - **Critical — a running live process keeps its loaded code.** Deploying source
@@ -247,23 +320,21 @@ exchange position, and the exchange-side stop keeps working while it is down.
   Pending closes now persist their trigger IDs and retry complete fill matching.
   Add paginated exchange history and persistent IDs for all entry/exit orders
   before enabling automatic recovery of arbitrary manual or partial trades.
-- **Medium — funding and backtests remain estimates.** Paper applies the
-  current hourly funding rate across each bar; historical funding, queueing,
-  partial fills and liquidity are not modeled. Recheck the strategy with
-  historical funding and exchange-side testnet fills before sizing live.
-- **Medium — exchange day-open baseline is approximate.** `guard_baseline`
-  reads Hyperliquid's `portfolio` `"day"` bucket (`accountValueHistory`), which
-  samples roughly hourly and includes deposits/withdrawals alongside trading
-  PnL. Changing `LiveBroker.guard_baseline` was out of scope for this engine
-  fix; follow up by reconciling `user_non_funding_ledger_updates` or exact
-  midnight snapshots if strict transfer-adjusted day baselines are needed.
-- **Medium — recovered stop size and direction are not cross-checked.**
-  `LiveBroker.recover_triggers` classifies resting reduce-only trigger orders
-  by price side relative to entry without verifying that trigger order size
-  covers the full exchange position (or that `side` matches). Changing
-  `recover_triggers` was out of scope for the engine halt fix; follow up by
-  validating trigger order size and closing side against the exchange position
-  and halting on partial-size protection.
+- **Medium (mitigated) — paper funding on live polls is still the spot hour.**
+  Backtests pay cached `fundingHistory` per bar; paper **replay** of unseen
+  bars after downtime now uses `fundingHistory` too (spot only as fallback).
+  The steady-state single-bar poll still uses the current hour. Voiding,
+  partial fills and liquidity remain unmodeled.
+- **Medium (mitigated) — exchange day-open baseline is still hourly.**
+  `guard_baseline` still starts from the portfolio `"day"` sample nearest
+  midnight, then adjusts for post-midnight USDC deposits/withdrawals/transfers
+  via `userNonFundingLedgerUpdates`. Intra-hour price drift before midnight and
+  unmapped ledger types remain.
+- **Low (was Medium) — recovered stops require size and closing side.**
+  `recover_triggers` now rejects reduce-only triggers whose size is below the
+  position (within size decimals) or whose `isBuy`/side would not close the
+  position. Missing size/side fields still fall back to price classification
+  only.
 - **High — no testnet exchange-fill validation of these live paths.** Tests use
   fake exchange responses, and the cross-check uses public candles only (an
   evidence gap, not a claim that testnet will fail). On a separate, authorized

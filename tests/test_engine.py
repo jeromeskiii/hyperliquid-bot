@@ -1269,3 +1269,62 @@ def test_engine_run_once_returns_false_on_error_and_true_on_success(tmp_path):
     engine.step = lambda: original_step(now)
     assert engine.run(once=True) is True
     assert json.loads((tmp_path / "status.json").read_text())["error"] is None
+
+
+def test_paper_replay_uses_historical_funding_not_spot(tmp_path):
+    """MED-1: unseen bars must pay contemporaneous fundingHistory rates."""
+    now = 1_800_000_000_000
+    step = INTERVAL_MS["15m"]
+    engine, broker, info = build(tmp_path, now, slippage_bps=0.0, taker_fee_bps=0.0)
+    # Open a long, then pretend we missed two bars while funding spiked.
+    assert engine.step(now) == "open:long"
+    pos = engine.state.position
+    assert pos is not None
+    pos.stop = 1.0  # keep the position through the replay
+    pos.take_profit = None
+    entry_equity = engine.state.equity
+    notional = pos.notional
+    hour = (now // 3_600_000) * 3_600_000
+    info.funding = lambda coin: 0.0  # spot would charge nothing
+
+    def funding_history(coin, start, end=None):
+        return [(hour - 3_600_000, 0.01), (hour, 0.02)]
+
+    info.funding_history = funding_history
+    # Two unseen bars in different UTC hours so rates differ.
+    older = hour - 3_600_000 + step
+    newer = hour + step
+    engine.state.last_candle_ts = older - step  # both older and newer are unseen
+    warmup = [Candle(older - step * (i + 1), 100, 100.1, 99.9, 100) for i in range(60, 0, -1)]
+    info.candles = lambda coin, interval, start, end: warmup + [
+        Candle(older, 100, 100.1, 99.9, 100), Candle(newer, 100, 100.1, 99.9, 100),
+    ]
+    engine.step(newer + step)
+    # 15m bars: 0.01/4 + 0.02/4 of notional (bar_funding prorates).
+    expected = notional * (0.01 / 4 + 0.02 / 4)
+    assert engine.state.equity == pytest.approx(entry_equity - expected)
+    assert pos.funding_paid == pytest.approx(expected)
+
+
+def test_paper_funding_falls_back_to_spot_when_history_fails(tmp_path):
+    now = 1_800_000_000_000
+    step = INTERVAL_MS["15m"]
+    engine, broker, info = build(tmp_path, now, slippage_bps=0.0, taker_fee_bps=0.0)
+    assert engine.step(now) == "open:long"
+    pos = engine.state.position
+    pos.stop = 1.0
+    pos.take_profit = None
+    before = engine.state.equity
+    engine.state.last_candle_ts = now - 2 * step
+    info.funding = lambda coin: 0.04  # 4% per hour → 1% per 15m bar
+
+    def boom(*a, **k):
+        raise RuntimeError("fundingHistory down")
+
+    info.funding_history = boom
+    last = now - step
+    info.candles = lambda coin, interval, start, end: [
+        Candle(last - step * i, 100, 100.1, 99.9, 100) for i in range(60, -1, -1)
+    ]
+    engine.step(now)
+    assert engine.state.equity == pytest.approx(before - pos.notional * 0.01)

@@ -54,6 +54,12 @@ class Position:
     take_profit: float | None = None
     opened_ts: int = 0
     entry_fee: float = 0.0
+    # Journal fields: filled at arm / while open; cleared with the position.
+    funding_paid: float = 0.0  # USD paid out of equity (positive = cost)
+    risk_distance: float = 0.0  # |entry - stop| used for R
+    guard_consec_losses: int = 0
+    guard_day_loss_pct: float = 0.0
+    guard_cooldown_until: int = 0
 
     @property
     def notional(self) -> float:
@@ -91,3 +97,5 @@ class AccountState:
     last_candle_ts: int = 0
     fills: list[Fill] = field(default_factory=list)
     pending_close: dict | None = None
+    # Ephemeral handoff from broker.close → journal; not persisted.
+    last_close: dict | None = None

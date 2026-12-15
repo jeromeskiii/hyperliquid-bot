@@ -583,3 +583,110 @@ def test_refused_take_profit_warns_and_keeps_the_stop(patched, capsys):
     assert broker.tp_oid is None
     assert pos.take_profit is None  # dropped so the close path stops chasing it
     assert "take-profit trigger not accepted" in capsys.readouterr().out
+
+
+def test_guard_baseline_adjusts_for_midday_deposit(patched):
+    """MED-2: a deposit after midnight must raise day_open, not erase losses."""
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+
+    class Info(FakeInfo):
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "10000.0"],
+                                                     [now, "9800.0"]]}]]
+
+        def user_non_funding_ledger_updates(self, address, start, end=None):
+            return [{
+                "time": midnight + 3_600_000,
+                "delta": {"type": "deposit", "usdcValue": "500", "destination": address},
+            }]
+
+        def user_fills(self, address):
+            return []
+
+    baseline = LiveBroker(cfg(), Info(), object(), "0xabc", 3).guard_baseline(now)
+    assert baseline is not None
+    assert baseline["day_open"] == pytest.approx(10_500.0)
+
+
+def test_guard_baseline_adjusts_for_withdrawal(patched):
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+
+    class Info(FakeInfo):
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "10000.0"]]}]]
+
+        def user_non_funding_ledger_updates(self, address, start, end=None):
+            return [{
+                "time": midnight + 60_000,
+                "delta": {"type": "withdraw", "usdcValue": "200", "user": address},
+            }]
+
+        def user_fills(self, address):
+            return []
+
+    baseline = LiveBroker(cfg(), Info(), object(), "0xabc", 3).guard_baseline(now)
+    assert baseline is not None
+    assert baseline["day_open"] == pytest.approx(9_800.0)
+
+
+def test_guard_baseline_survives_ledger_failure(patched):
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+
+    class Info(FakeInfo):
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "24.0"]]}]]
+
+        def user_non_funding_ledger_updates(self, address, start, end=None):
+            raise RuntimeError("ledger down")
+
+        def user_fills(self, address):
+            return []
+
+    baseline = LiveBroker(cfg(), Info(), object(), "0xabc", 3).guard_baseline(now)
+    assert baseline is not None
+    assert baseline["day_open"] == pytest.approx(24.0)
+
+
+def test_recover_triggers_rejects_undersized_stop(patched):
+    """MED-3: a half-size stop must not count as full protection."""
+    triggers = [
+        {"coin": "BTC", "oid": 11, "isTrigger": True, "reduceOnly": True,
+         "triggerPx": "99.0", "sz": "0.5", "isBuy": False},
+        {"coin": "BTC", "oid": 12, "isTrigger": True, "reduceOnly": True,
+         "triggerPx": "102.0", "sz": "1.0", "isBuy": False},
+    ]
+    broker = LiveBroker(cfg(), FakeInfo(triggers=triggers), object(), "0xabc", 3)
+    pos = Position(Side.LONG, 1.0, 100.0, 0.0, None, 0)
+    assert broker.recover_triggers(pos) == 1  # TP only
+    assert broker.stop_oid is None
+    assert broker.tp_oid == 12
+    assert pos.stop == 0.0
+    assert pos.take_profit == 102.0
+
+
+def test_recover_triggers_rejects_wrong_closing_side(patched):
+    triggers = [
+        # isBuy True would open/add long, not close it
+        {"coin": "BTC", "oid": 11, "isTrigger": True, "reduceOnly": True,
+         "triggerPx": "99.0", "sz": "1.0", "isBuy": True},
+    ]
+    broker = LiveBroker(cfg(), FakeInfo(triggers=triggers), object(), "0xabc", 3)
+    pos = Position(Side.LONG, 1.0, 100.0, 0.0, None, 0)
+    assert broker.recover_triggers(pos) == 0
+    assert broker.stop_oid is None
+
+
+def test_recover_triggers_accepts_full_size_correct_side(patched):
+    triggers = [
+        {"coin": "BTC", "oid": 11, "isTrigger": True, "reduceOnly": True,
+         "triggerPx": "99.0", "sz": "1.0", "isBuy": False},
+        {"coin": "BTC", "oid": 12, "isTrigger": True, "reduceOnly": True,
+         "triggerPx": "102.0", "sz": "1.0", "isBuy": False},
+    ]
+    broker = LiveBroker(cfg(), FakeInfo(triggers=triggers), object(), "0xabc", 3)
+    pos = Position(Side.LONG, 1.0, 100.0, 0.0, None, 0)
+    assert broker.recover_triggers(pos) == 2
+    assert (broker.stop_oid, broker.tp_oid) == (11, 12)

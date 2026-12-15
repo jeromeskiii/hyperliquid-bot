@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 
 from .broker import PaperBroker
 from .config import Config
+from .journal import TradeJournal
 from .models import AccountState, Candle, ExitReason, Side, Signal
 from .risk import Guard, size_position
 from .strategy import EmaAtrStrategy
@@ -52,19 +53,53 @@ def _r_multiple(fill, stop_distance: float) -> float:
 
 
 class Backtester:
-    def __init__(self, cfg: Config, sz_decimals: int, funding_bps_hour: float = 0.0) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        sz_decimals: int,
+        funding_bps_hour: float = 0.0,
+        funding_per_bar: list[float] | None = None,
+        journal: TradeJournal | None = None,
+    ) -> None:
         self.cfg = cfg
         self.sz_decimals = sz_decimals
         self.funding_bps_hour = funding_bps_hour
-        # The estimate is per hour (as Hyperliquid settles it); a bar pays only
-        # its share of the hour, so a 5m bar pays a twelfth of the rate.
+        self.funding_per_bar = funding_per_bar
+        self.journal = journal
+        # Constant estimate is per hour (as Hyperliquid settles it); a bar pays
+        # only its share of the hour, so a 5m bar pays a twelfth of the rate.
+        # Prefer ``funding_per_bar`` (historical settlements) when provided.
         self.funding = funding_bps_hour / 10_000 * MINUTES[cfg.interval] / 60
         self.strategy = EmaAtrStrategy(cfg)
         self.guard = Guard(cfg)
 
+    def _funding_for(self, index: int) -> float:
+        if self.funding_per_bar is None:
+            return self.funding
+        return self.funding_per_bar[index]
+
+    def _journal(self, state: AccountState) -> None:
+        close = state.last_close
+        if self.journal is None or close is None:
+            return
+        self.journal.append(
+            close, coin=self.cfg.coin, mode="backtest", equity_after=state.equity)
+        state.last_close = None
+
+    def _stamp_entry(self, state: AccountState, marked: float) -> None:
+        pos = state.position
+        if pos is None or not pos.stop:
+            return
+        pos.risk_distance = abs(pos.entry - pos.stop)
+        pos.guard_consec_losses = state.consecutive_losses
+        pos.guard_day_loss_pct = self.guard.day_loss_pct(state, marked)
+        pos.guard_cooldown_until = state.cooldown_until
+
     def run(self, candles: list[Candle]) -> BacktestResult:
         if len(candles) <= self.strategy.warmup() + 2:
             raise ValueError("not enough candles for the configured warm-up")
+        if self.funding_per_bar is not None and len(self.funding_per_bar) != len(candles):
+            raise ValueError("funding_per_bar length must match candles")
         state = AccountState(equity=self.cfg.equity_usd, day_start_equity=self.cfg.equity_usd)
         broker = PaperBroker(self.cfg, self.sz_decimals, state)
         equity_curve = [state.equity]
@@ -90,6 +125,7 @@ class Backtester:
                     fill = broker.close(candle.ts, candle.open, ExitReason.SIGNAL.value)
                     r_multiples.append(_r_multiple(fill, stop_distance))
                     self.guard.record_close(state, fill.pnl, candle.ts)
+                    self._journal(state)
                 elif state.position is None and not blocked and state.equity > 0:
                     sizing = size_position(self.cfg, state.equity, side, candle.open,
                                            pending.atr, self.sz_decimals)
@@ -102,14 +138,16 @@ class Backtester:
                             state.position.take_profit = (
                                 fill.price + distance * self.cfg.take_profit_r if side is Side.LONG
                                 else fill.price - distance * self.cfg.take_profit_r)
+                        self._stamp_entry(state, marked)
                 pending = None
 
             if state.position is not None:
                 stop_distance = abs(state.position.entry - state.position.stop)
-                fill = broker.check_candle(candle, self.funding)
+                fill = broker.check_candle(candle, self._funding_for(j))
                 if fill:
                     r_multiples.append(_r_multiple(fill, stop_distance))
                     self.guard.record_close(state, fill.pnl, candle.ts)
+                    self._journal(state)
                     max_streak = max(max_streak, state.consecutive_losses)
                     if state.halted_reason is None and state.equity <= 0:
                         state.halted_reason = "equity-exhausted"
@@ -128,6 +166,7 @@ class Backtester:
             fill = broker.close(last.ts, last.close, ExitReason.MANUAL.value)
             r_multiples.append(_r_multiple(fill, stop_distance))
             self.guard.record_close(state, fill.pnl, last.ts)
+            self._journal(state)
             max_streak = max(max_streak, state.consecutive_losses)
             equity_curve[-1] = state.equity
 

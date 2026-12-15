@@ -18,6 +18,20 @@ def test_defaults_validate():
     assert validate(Config()).coin == "BTC"
 
 
+def test_active_coins_falls_back_to_coin():
+    from hlbot.config import active_coins
+
+    assert active_coins(validate(Config(coin="SOL"))) == ("SOL",)
+    assert active_coins(validate(Config(coin="BTC", coins=("BTC", "ETH", "SOL")))) == (
+        "BTC", "ETH", "SOL")
+
+
+def test_coins_list_loads_from_toml(tmp_path):
+    path = write(tmp_path, 'coin = "BTC"\ncoins = ["BTC", "ETH"]\n')
+    cfg = load(path)
+    assert cfg.coins == ("BTC", "ETH")
+
+
 def test_rejects_unknown_key(tmp_path):
     with pytest.raises(ConfigError, match="unknown config key"):
         load(write(tmp_path, "coin = 'BTC'\nnope = 1\n"))

@@ -1,0 +1,37 @@
+name: weekly-backtest
+
+# Re-run the committed drift baseline on a schedule. Exit 2 + webhook when
+# trade count or win rate leaves the band (same notify path as heartbeat/ntfy).
+
+on:
+  schedule:
+    - cron: "0 15 * * 1"   # Mondays 15:00 UTC
+  workflow_dispatch:
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e .
+      - name: Write CI config
+        run: |
+          cp hlbot/config.example.toml config.toml
+          python - <<'PY'
+          from pathlib import Path
+          text = Path("config.toml").read_text()
+          if "coins =" not in text:
+              text = text.replace(
+                  'coin = "BTC"',
+                  'coin = "BTC"\ncoins = ["BTC", "ETH", "SOL"]',
+              )
+          Path("config.toml").write_text(text)
+          PY
+      - name: Drift check
+        env:
+          HL_ALERT_WEBHOOK: ${{ secrets.HL_ALERT_WEBHOOK }}
+        run: hlbot drift --baseline deploy/drift-baseline.json --allow-partial --notify

@@ -29,6 +29,9 @@ class Config:
     network: str = "mainnet"
     mode: str = "paper"
     coin: str = "BTC"
+    # Optional universe for one-process multi-coin runs. Empty → just ``coin``.
+    # One position per coin; risk_per_trade_pct still applies per entry.
+    coins: tuple[str, ...] = ()
     account_address: str = ""
     interval: str = "15m"
     ema_fast: int = 12
@@ -79,6 +82,8 @@ def validate(cfg: Config) -> Config:
     _check(cfg.network in NETWORKS, f"network must be one of {sorted(NETWORKS)}")
     _check(cfg.mode in MODES, f"mode must be one of {sorted(MODES)}")
     _check(bool(cfg.coin.strip()), "coin is required")
+    for name in cfg.coins:
+        _check(bool(str(name).strip()), "coins entries must be non-empty")
     _check(cfg.interval in INTERVALS, f"interval must be one of {sorted(INTERVALS)}")
     _check(not cfg.account_address or bool(re.fullmatch(r"0x[0-9a-fA-F]{40}", cfg.account_address)),
            "account_address must be 0x followed by 40 hex characters")
@@ -105,13 +110,25 @@ def validate(cfg: Config) -> Config:
     return cfg
 
 
+def active_coins(cfg: Config) -> tuple[str, ...]:
+    """Coins this process should trade: ``coins`` if set, otherwise ``(coin,)``."""
+    if cfg.coins:
+        return tuple(str(c).strip() for c in cfg.coins)
+    return (cfg.coin.strip(),)
+
+
 def load(path: str | Path) -> Config:
     raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
     known = {f.name for f in fields(Config)}
     unknown = sorted(set(raw) - known)
     if unknown:
         raise ConfigError(f"unknown config key(s): {', '.join(unknown)}")
-    return validate(Config(**raw))
+    data = dict(raw)
+    if "coins" in data:
+        if not isinstance(data["coins"], list):
+            raise ConfigError("coins must be a list of strings")
+        data["coins"] = tuple(data["coins"])
+    return validate(Config(**data))
 
 
 def load_private_key(key_file: str | Path | None = None) -> str:

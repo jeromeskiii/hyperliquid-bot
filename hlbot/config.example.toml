@@ -2,6 +2,8 @@
 network = "mainnet"          # mainnet | testnet (testnet is a separate exchange)
 mode = "paper"               # paper | live
 coin = "BTC"
+# Optional: one process round-robins these (one position per coin). Empty = [coin].
+# coins = ["BTC", "ETH", "SOL"]
 account_address = ""         # watch/trade this account (empty = the signing key's address)
 
 # Strategy

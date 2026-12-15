@@ -88,6 +88,48 @@ class InfoClient:
         except (KeyError, TypeError, ValueError):
             return None
 
+    def funding_history(self, coin: str, start_ms: int, end_ms: int | None = None) -> list[tuple[int, float]]:
+        """Hourly funding settlements in ``[start_ms, end_ms]`` (rate as a decimal).
+
+        The info API returns at most 500 rows per call; this pages forward until
+        the window is covered or the exchange has nothing newer.
+        """
+        cursor = int(start_ms)
+        end = int(end_ms) if end_ms is not None else None
+        out: list[tuple[int, float]] = []
+        while True:
+            payload: dict[str, Any] = {"type": "fundingHistory", "coin": coin, "startTime": cursor}
+            if end is not None:
+                payload["endTime"] = end
+            raw = self._post(payload)
+            if isinstance(raw, dict):
+                raise ApiError(f"fundingHistory returned {raw}")
+            if not raw:
+                break
+            progressed = False
+            for row in raw:
+                try:
+                    ts = int(row["time"])
+                    rate = float(row["fundingRate"])
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ApiError(f"malformed funding row: {row!r}") from error
+                if ts < cursor:
+                    continue
+                if end is not None and ts > end:
+                    return out
+                out.append((ts, rate))
+                progressed = True
+            last_ts = int(raw[-1]["time"])
+            nxt = last_ts + 1
+            if not progressed or nxt <= cursor:
+                break
+            cursor = nxt
+            if end is not None and cursor > end:
+                break
+            if len(raw) < 500:
+                break
+        return out
+
     def candles(self, coin: str, interval: str, start_ms: int, end_ms: int) -> list[Candle]:
         raw = self._post({"type": "candleSnapshot",
                           "req": {"coin": coin, "interval": interval,
@@ -137,6 +179,22 @@ class InfoClient:
 
     def user_fills(self, address: str) -> list[dict[str, Any]]:
         return self._post({"type": "userFills", "user": address})
+
+    def user_non_funding_ledger_updates(
+        self, address: str, start_ms: int, end_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Deposits, withdrawals, transfers and other non-funding ledger rows."""
+        payload: dict[str, Any] = {
+            "type": "userNonFundingLedgerUpdates",
+            "user": address,
+            "startTime": int(start_ms),
+        }
+        if end_ms is not None:
+            payload["endTime"] = int(end_ms)
+        raw = self._post(payload)
+        if isinstance(raw, dict):
+            raise ApiError(f"userNonFundingLedgerUpdates returned {raw}")
+        return list(raw)
 
     def portfolio(self, address: str) -> list[Any]:
         """Account-value and PnL history buckets (``day``, ``week``, ...)."""

@@ -25,8 +25,14 @@ def state_to_dict(state: AccountState) -> dict:
     pos = None
     if state.position:
         p = state.position
-        pos = {"side": p.side.value, "size": p.size, "entry": p.entry, "stop": p.stop,
-               "take_profit": p.take_profit, "opened_ts": p.opened_ts, "entry_fee": p.entry_fee}
+        pos = {
+            "side": p.side.value, "size": p.size, "entry": p.entry, "stop": p.stop,
+            "take_profit": p.take_profit, "opened_ts": p.opened_ts, "entry_fee": p.entry_fee,
+            "funding_paid": p.funding_paid, "risk_distance": p.risk_distance,
+            "guard_consec_losses": p.guard_consec_losses,
+            "guard_day_loss_pct": p.guard_day_loss_pct,
+            "guard_cooldown_until": p.guard_cooldown_until,
+        }
     return {
         "equity": state.equity, "realized_pnl": state.realized_pnl, "fees_paid": state.fees_paid,
         "position": pos, "trades": state.trades, "wins": state.wins, "losses": state.losses,
@@ -38,12 +44,18 @@ def state_to_dict(state: AccountState) -> dict:
     }
 
 
+def _position_from_dict(p: dict) -> Position:
+    return Position(
+        Side(p["side"]), float(p["size"]), float(p["entry"]), float(p["stop"]),
+        p.get("take_profit"), int(p.get("opened_ts", 0)), float(p.get("entry_fee", 0.0)),
+        float(p.get("funding_paid", 0.0)), float(p.get("risk_distance", 0.0)),
+        int(p.get("guard_consec_losses", 0)), float(p.get("guard_day_loss_pct", 0.0)),
+        int(p.get("guard_cooldown_until", 0)),
+    )
+
+
 def state_from_dict(raw: dict) -> AccountState:
-    pos = None
-    if raw.get("position"):
-        p = raw["position"]
-        pos = Position(Side(p["side"]), float(p["size"]), float(p["entry"]), float(p["stop"]),
-                       p.get("take_profit"), int(p.get("opened_ts", 0)), float(p.get("entry_fee", 0.0)))
+    pos = _position_from_dict(raw["position"]) if raw.get("position") else None
     return AccountState(
         equity=float(raw["equity"]), realized_pnl=float(raw.get("realized_pnl", 0.0)),
         fees_paid=float(raw.get("fees_paid", 0.0)), position=pos,

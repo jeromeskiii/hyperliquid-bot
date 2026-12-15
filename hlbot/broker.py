@@ -15,6 +15,80 @@ class BrokerError(RuntimeError):
     pass
 
 
+# Ledger delta types that change clearinghouse USDC without trading PnL.
+_LEDGER_INFLOW = {
+    "deposit", "receive", "accountClassTransfer", "internalTransfer",
+    "spotTransfer", "send", "withdraw", "liquidation",
+}
+
+
+def ledger_usdc_delta(delta: dict[str, Any], address: str) -> float:
+    """Signed USDC impact on this user's account from one non-funding ledger row.
+
+    Positive = capital in (raises the day-open baseline so deposits cannot
+    erase a trading drawdown). Best-effort: unknown shapes contribute 0.
+    """
+    kind = str(delta.get("type") or "")
+    try:
+        usdc = float(delta.get("usdcValue") or delta.get("amount") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if usdc == 0.0:
+        return 0.0
+    addr = address.lower()
+    dest = str(delta.get("destination") or "").lower()
+    user = str(delta.get("user") or "").lower()
+    if kind in {"deposit", "receive"}:
+        return abs(usdc)
+    if kind in {"withdraw"}:
+        return -abs(usdc)
+    if kind in {"send"}:
+        # send: user is sender; destination is recipient
+        if user == addr:
+            return -abs(usdc)
+        if dest == addr:
+            return abs(usdc)
+        return 0.0
+    if kind in {"spotTransfer", "internalTransfer", "accountClassTransfer"}:
+        # Destination receives; user/source sends. Spot→perp into this address
+        # increases clearinghouse accountValue; the reverse decreases it.
+        token = str(delta.get("token") or delta.get("feeToken") or "USDC").upper()
+        if token not in {"USDC", "USDC0", ""} and "usdcValue" not in delta:
+            return 0.0
+        if dest == addr:
+            return abs(usdc)
+        if user == addr:
+            return -abs(usdc)
+        return 0.0
+    if kind in _LEDGER_INFLOW:
+        return 0.0
+    return 0.0
+
+
+def _trigger_size(order: dict[str, Any]) -> float | None:
+    for key in ("sz", "origSz", "size"):
+        if key in order and order[key] is not None:
+            try:
+                return float(order[key])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _trigger_closes_long(order: dict[str, Any]) -> bool | None:
+    """True if the order sells (closes a long). None if side cannot be read."""
+    if "isBuy" in order:
+        return not bool(order["isBuy"])
+    if "b" in order:
+        return not bool(order["b"])
+    side = str(order.get("side") or "").lower()
+    if side in {"a", "ask", "sell", "short"}:
+        return True
+    if side in {"b", "bid", "buy", "long"}:
+        return False
+    return None
+
+
 def _apply_slippage(price: float, side: Side, bps: float, opening: bool) -> float:
     # Opening long or closing short pays up; opening short or closing long sells down.
     direction = side.sign if opening else -side.sign
@@ -57,6 +131,16 @@ class PaperBroker:
         self.state.trades += 1
         fill = Fill(ts, pos.side, pos.size, px, fee, reason, pnl - fee)
         self.state.fills.append(fill)
+        self.state.last_close = {
+            "side": pos.side.value, "size": pos.size, "entry_ts": pos.opened_ts,
+            "entry_px": pos.entry, "exit_ts": ts, "exit_px": px, "stop": pos.stop,
+            "take_profit": pos.take_profit, "risk_distance": pos.risk_distance,
+            "exit_reason": reason, "pnl": pnl - fee, "entry_fee": pos.entry_fee,
+            "exit_fee": fee, "funding_paid": pos.funding_paid,
+            "guard_consec_losses": pos.guard_consec_losses,
+            "guard_day_loss_pct": pos.guard_day_loss_pct,
+            "guard_cooldown_until": pos.guard_cooldown_until,
+        }
         self.state.position = None
         return fill
 
@@ -82,7 +166,9 @@ class PaperBroker:
             funding_per_bar = funding_hour
         pos = self.state.position
         if funding_per_bar is not None and pos:
-            self.state.equity -= pos.notional * funding_per_bar * pos.side.sign
+            paid = pos.notional * funding_per_bar * pos.side.sign
+            self.state.equity -= paid
+            pos.funding_paid += paid
         if not pos:
             return None
         tp = pos.take_profit
@@ -205,6 +291,21 @@ class LiveBroker:
                 day_open = float(values[-1][1]) - float(pnls.get(values[-1][0], 0) or 0)
         if day_open is None or day_open <= 0:
             return None
+        # Transfers after the day-open sample must not rewrite trading PnL.
+        try:
+            ledger = self.info.user_non_funding_ledger_updates(self.address, midnight, now_ms)
+            for row in ledger:
+                ts = int(row.get("time") or 0)
+                if ts <= midnight:
+                    continue
+                delta = row.get("delta") or {}
+                if not isinstance(delta, dict):
+                    continue
+                day_open += ledger_usdc_delta(delta, self.address)
+        except Exception:
+            pass
+        if day_open <= 0:
+            return None
         losses, last_loss = 0, 0
         try:
             fills = self.info.user_fills(self.address) or []
@@ -228,7 +329,9 @@ class LiveBroker:
         adopts or re-matches a position would otherwise market-close later and
         leave the exchange triggers resting. Match the position's own
         reduce-only trigger orders and classify by which side of entry they sit
-        on. Returns how many triggers were found (0 = position unprotected).
+        on. A stop is accepted only when size covers the position (within size
+        decimals) and, when present, the closing side matches. Returns how many
+        qualifying triggers were found (0 = position unprotected).
         """
         if orders is None:
             try:
@@ -236,7 +339,9 @@ class LiveBroker:
             except Exception:
                 return 0
         entry = pos.entry
+        tol = 10 ** -self.sz_decimals
         found = 0
+        self.stop_oid = self.tp_oid = None
         for order in orders:
             if order.get("coin") != self.cfg.coin or not order.get("isTrigger", True):
                 continue
@@ -248,6 +353,15 @@ class LiveBroker:
             except (KeyError, TypeError, ValueError):
                 continue
             if px <= 0:
+                continue
+            closes_long = _trigger_closes_long(order)
+            if closes_long is not None:
+                # Long needs a sell trigger; short needs a buy trigger.
+                if (pos.side is Side.LONG) != closes_long:
+                    continue
+            size = _trigger_size(order)
+            if size is not None and size + tol < pos.size:
+                # Partial protection is not a stop we can trust.
                 continue
             # Long: stop sits below entry, TP above. Short: mirrored.
             below = px <= entry
@@ -471,6 +585,17 @@ class LiveBroker:
                 self.place_triggers(pos)
             else:
                 self.state.trades += 1
+                # Live funding hits exchange equity; paper tracks it on the position.
+                self.state.last_close = {
+                    "side": pos.side.value, "size": got, "entry_ts": pos.opened_ts,
+                    "entry_px": pos.entry, "exit_ts": ts, "exit_px": px, "stop": pos.stop,
+                    "take_profit": pos.take_profit, "risk_distance": pos.risk_distance,
+                    "exit_reason": reason, "pnl": pnl - fee, "entry_fee": pos.entry_fee,
+                    "exit_fee": fee, "funding_paid": pos.funding_paid,
+                    "guard_consec_losses": pos.guard_consec_losses,
+                    "guard_day_loss_pct": pos.guard_day_loss_pct,
+                    "guard_cooldown_until": pos.guard_cooldown_until,
+                }
                 self.state.position = None
                 self.stop_oid = self.tp_oid = None
         return Fill(ts, pos.side, got, px, fee, reason, pnl - fee)

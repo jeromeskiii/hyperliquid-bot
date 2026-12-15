@@ -12,6 +12,7 @@ from typing import Any
 from .api import ApiError, InfoClient
 from .broker import BrokerError, LiveBroker, PaperBroker
 from .config import Config
+from .journal import TradeJournal
 from .models import Candle, ExitReason, Fill, Position, Side
 from .risk import Guard, size_position, utc_day
 from .state import StateStore
@@ -29,7 +30,8 @@ class Engine:
     def __init__(self, cfg: Config, info: InfoClient, broker: Any, store: StateStore,
                  strategy: EmaAtrStrategy, guard: Guard, data_dir: str | Path,
                  log: Callable[[str], None] = print,
-                 notify: Callable[[str], None] | None = None) -> None:
+                 notify: Callable[[str], None] | None = None,
+                 journal: TradeJournal | None = None) -> None:
         self.cfg = cfg
         self.info = info
         self.broker = broker
@@ -39,6 +41,7 @@ class Engine:
         self.data_dir = Path(data_dir)
         self.log = log
         self.notify = notify or (lambda text: None)
+        self.journal = journal or TradeJournal(self.data_dir / "journal.csv")
         self._alerted: str | None = None
         self._anchored_day: str | None = None
         self.state = store.load(cfg.equity_usd)
@@ -98,10 +101,28 @@ class Engine:
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
 
+    def _stamp_entry_guard(self, pos: Position, now_ms: int, mark: float | None) -> None:
+        """Capture risk distance and guard context at entry for the journal."""
+        if pos.stop:
+            pos.risk_distance = abs(pos.entry - pos.stop)
+        marked = self._marked_equity(mark)
+        pos.guard_consec_losses = self.state.consecutive_losses
+        pos.guard_day_loss_pct = self.guard.day_loss_pct(self.state, marked)
+        pos.guard_cooldown_until = self.state.cooldown_until
+
     def _after_close(self, pnl: float, now_ms: int) -> None:
+        close = self.state.last_close
         self.guard.record_close(self.state, pnl, now_ms)
-        self.log(f"closed pnl={pnl:.2f} equity={self.state.equity:.2f} "
-                 f"consec_losses={self.state.consecutive_losses}")
+        if close is not None:
+            row = self.journal.append(
+                close, coin=self.cfg.coin, mode=self.cfg.mode, equity_after=self.state.equity)
+            self.state.last_close = None
+            self.log(f"closed pnl={pnl:.2f} R={row['r_multiple']:.3f} "
+                     f"funding={row['funding_paid']:.4f} equity={self.state.equity:.2f} "
+                     f"consec_losses={self.state.consecutive_losses}")
+        else:
+            self.log(f"closed pnl={pnl:.2f} equity={self.state.equity:.2f} "
+                     f"consec_losses={self.state.consecutive_losses}")
         self.store.save(self.state)
 
     def _closed(self, now_ms: int) -> list[Candle]:
@@ -323,6 +344,16 @@ class Engine:
         self.state.realized_pnl += pnl
         self.state.fills.append(Fill(now_ms, pos.side, sz, px, fee, reason, pnl))
         self.state.fees_paid += fee
+        self.state.last_close = {
+            "side": pos.side.value, "size": sz, "entry_ts": pos.opened_ts,
+            "entry_px": pos.entry, "exit_ts": now_ms, "exit_px": px, "stop": pos.stop,
+            "take_profit": pos.take_profit, "risk_distance": pos.risk_distance,
+            "exit_reason": reason, "pnl": pnl, "entry_fee": pos.entry_fee,
+            "exit_fee": fee, "funding_paid": pos.funding_paid,
+            "guard_consec_losses": pos.guard_consec_losses,
+            "guard_day_loss_pct": pos.guard_day_loss_pct,
+            "guard_cooldown_until": pos.guard_cooldown_until,
+        }
         self.state.position = None
         self.state.pending_close = None
         self.broker.stop_oid = self.broker.tp_oid = None
@@ -374,16 +405,14 @@ class Engine:
             self.state.last_candle_ts = latest.ts
 
         if self.state.position:
-            # info.funding() is an hourly rate; each bar pays its share of the
-            # hour, however wide the bar is (a 5m bar pays one twelfth).
-            funding_rate = None
+            # Paper: each unseen bar pays its own funding. After downtime a
+            # single spot rate would rewrite history; prefer fundingHistory.
+            funding_by_ts: dict[int, float] = {}
             if isinstance(self.broker, PaperBroker) and unseen:
-                hourly = self.info.funding(self.cfg.coin)
-                if hourly is not None:
-                    funding_rate = hourly * interval_ms / 3_600_000
+                funding_by_ts = self._paper_funding_rates(unseen, interval_ms)
             for candle in (unseen or [latest]):
                 fresh = candle.ts > previous_last
-                funding = funding_rate if fresh else None
+                funding = funding_by_ts.get(candle.ts) if fresh else None
                 fill = self.broker.check_candle(candle, funding)
                 if fill:
                     # The paper book has already applied and cleared the position.
@@ -419,6 +448,7 @@ class Engine:
                     pos.take_profit = (None if self.cfg.take_profit_r <= 0 else
                                        fill.price + distance * self.cfg.take_profit_r if signal.side is Side.LONG
                                        else fill.price - distance * self.cfg.take_profit_r)
+                    self._stamp_entry_guard(pos, latest.ts, mark)
                     # A shutdown between the fill and here leaves a detached
                     # position: resting triggers for it would outlive it.
                     if isinstance(self.broker, LiveBroker) and self.state.position is pos:
@@ -483,6 +513,29 @@ class Engine:
             return "flat"
         self.write_status(self._blocked(now_ms, manual, mark), mark)
         return "hold"
+
+    def _paper_funding_rates(self, candles: list[Candle], interval_ms: int) -> dict[int, float]:
+        """Per-bar funding for paper replay; fall back to spot if history fails."""
+        from .history import bar_funding, hour_bucket
+
+        scale = interval_ms / 3_600_000
+        out: dict[int, float] = {}
+        try:
+            start = candles[0].ts - 3_600_000
+            end = candles[-1].ts + interval_ms
+            rows = self.info.funding_history(self.cfg.coin, start, end)
+            hourly = {hour_bucket(ts): rate for ts, rate in rows}
+            if hourly:
+                for candle in candles:
+                    out[candle.ts] = bar_funding(hourly, candle.ts, self.cfg.interval)
+                return out
+        except Exception:
+            pass
+        spot = self.info.funding(self.cfg.coin)
+        if spot is None:
+            return out
+        rate = spot * scale
+        return {c.ts: rate for c in candles}
 
     def _fresh(self, candle: Candle, now_ms: int) -> bool:
         return now_ms - candle.ts <= 2 * INTERVAL_MS[self.cfg.interval]
