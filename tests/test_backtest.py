@@ -63,3 +63,28 @@ def test_backtest_halts_on_catastrophic_loss():
     candles = zigzag()
     result = Backtester(cfg(risk_per_trade_pct=10, max_leverage=10), 3).run(candles)
     assert result.halted in {None, "equity-exhausted", "daily-loss-limit"}
+
+
+class RecordedStrategy:
+    """Stub that replays precomputed signals, e.g. recorded LLM decisions."""
+
+    def __init__(self, signals):
+        self.signals = signals
+
+    def warmup(self):
+        return 32
+
+    def evaluate(self, candles):
+        return self.signals.get(candles[-1].ts, Signal(None, "recorded", 0.0))
+
+
+def test_injected_strategy_drives_the_backtest():
+    candles = zigzag()
+    atr = 1.0
+    # One long entry two bars into the backtest, the rest of the signals none.
+    signals = {candles[33].ts: Signal(Side.LONG, "recorded", atr)}
+    result = Backtester(cfg(), 3, strategy=RecordedStrategy(signals)).run(candles)
+    assert result.trades >= 1
+    # The injected strategy wins: EMA would have traded more.
+    ema_trades = Backtester(cfg(), 3).run(candles).trades
+    assert result.trades < ema_trades

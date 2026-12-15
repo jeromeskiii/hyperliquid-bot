@@ -52,14 +52,17 @@ def _r_multiple(fill, stop_distance: float) -> float:
 
 
 class Backtester:
-    def __init__(self, cfg: Config, sz_decimals: int, funding_bps_hour: float = 0.0) -> None:
+    def __init__(self, cfg: Config, sz_decimals: int, funding_bps_hour: float = 0.0,
+                 strategy: object | None = None) -> None:
         self.cfg = cfg
         self.sz_decimals = sz_decimals
         self.funding_bps_hour = funding_bps_hour
         # The estimate is per hour (as Hyperliquid settles it); a bar pays only
         # its share of the hour, so a 5m bar pays a twelfth of the rate.
         self.funding = funding_bps_hour / 10_000 * MINUTES[cfg.interval] / 60
-        self.strategy = EmaAtrStrategy(cfg)
+        # A recorded-signal strategy (e.g. replayed LLM decisions) can be
+        # injected; the default is the EMA cross.
+        self.strategy = strategy if strategy is not None else EmaAtrStrategy(cfg)
         self.guard = Guard(cfg)
 
     def run(self, candles: list[Candle]) -> BacktestResult:
