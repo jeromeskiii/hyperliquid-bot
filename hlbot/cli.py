@@ -276,7 +276,7 @@ def _run(cfg: Config, args, data_dir: Path, store: StateStore) -> int:
             return 1
         from eth_account import Account
         wallet = Account.from_key(key)
-        address = _account(cfg, "", wallet.address)
+        address = _account(cfg, args.address or "", wallet.address)
         broker = LiveBroker(cfg, info, wallet, address, sz_decimals)
         print(f"LIVE {cfg.network} {cfg.coin} {cfg.interval} account={address}")
     else:
@@ -336,12 +336,28 @@ def cmd_halt(args) -> int:
 
 def cmd_resume(args) -> int:
     cfg = _cfg(args)
-    path = _data_dir(cfg, args.data_dir) / "KILL"
-    if path.exists():
-        path.unlink()
+    path = _data_dir(cfg, args.data_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    kill = path / "KILL"
+    if kill.exists():
+        kill.unlink()
         print("resumed")
     else:
         print("not halted")
+    # Position-mismatch and equity halts live only in state; without clearing
+    # them here the CLI has no way back short of deleting the state file.
+    store = StateStore(path / "state.json")
+    if store.path.is_file():
+        try:
+            state = store.load(cfg.equity_usd)
+        except RuntimeError as error:
+            print(f"warn: {error}; state halt left in place")
+            return 0
+        if state.halted_reason:
+            print(f"cleared halt: {state.halted_reason}")
+            state.halted_reason = None
+            store.save(state)
+            print("stop the loop before resuming a state halt: a running loop keeps its own copy in memory")
     return 0
 
 
@@ -421,6 +437,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="trade (paper by default)")
     common(p)
     p.add_argument("--key-file")
+    p.add_argument("--address")
     p.add_argument("--data-dir")
     p.add_argument("--once", action="store_true")
     p.add_argument("--i-understand-live-risk", action="store_true")

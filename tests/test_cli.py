@@ -26,6 +26,28 @@ def test_halt_resume_status(tmp_path, monkeypatch):
     assert main(["status", "--data-dir", str(data)]) == 1
 
 
+def test_resume_clears_a_state_halt(tmp_path, monkeypatch):
+    from hlbot.state import StateStore
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["init"]) == 0
+    data = tmp_path / "data"
+    store = StateStore(data / "state.json")
+    state = store.load(1_000.0)
+    state.halted_reason = "position mismatch: local long 1 vs exchange flat"
+    store.save(state)
+
+    assert main(["resume", "--data-dir", str(data)]) == 0
+    assert store.load(1_000.0).halted_reason is None
+
+
+def test_run_accepts_an_address_override():
+    from hlbot.cli import build_parser
+
+    args = build_parser().parse_args(["run", "--address", "0x" + "1" * 40])
+    assert args.address == "0x" + "1" * 40
+
+
 def test_missing_config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert main(["status"]) == 1

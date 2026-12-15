@@ -71,6 +71,10 @@ engine's own optimism, not the port.
 - One 90-day bear sample. Three timeframes of it is still one sample.
 - Neither engine models queue position, partial fills, or a limit fill worse
   than its price.
+- These numbers predate the funding fix: funding used to be charged per bar at
+  the *hourly* rate, so the 5m rows overcharge it 12-fold and the 15m rows
+  4-fold. At 4.5bps taker fees the effect is small, but the 5m cells are the
+  most affected.
 - The 1h cell has ~100 trades, so its PF is noisy in both engines.
 
 ## Reproduce

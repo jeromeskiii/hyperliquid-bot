@@ -60,6 +60,24 @@ def test_rounding():
         round_price(0, 2)
 
 
+def test_round_price_keeps_precision_below_one_dollar():
+    # A cent-scale szDecimals must not cost significant figures: 0.006623 used
+    # to come back as 0.0066, collapsing an entry and its stop onto one tick.
+    assert round_price(0.006623, 0) == pytest.approx(0.006623)
+    assert round_price(0.006581, 0) == pytest.approx(0.006581)
+    assert round_price(0.0012345, 0) == pytest.approx(0.0012345, abs=5e-7)
+    assert round_price(0.1234567, 0) == pytest.approx(0.12346)  # capped at five figures
+
+
+def test_round_price_still_caps_at_six_decimals():
+    assert round_price(0.1234567, 2) == pytest.approx(0.1235)  # 6 - szDecimals decides
+
+
+def test_round_price_rounds_above_ten_thousand_to_five_figures():
+    assert round_price(123456.0, 2) == 123460.0
+    assert round_price(98765.4, 1) == 98765.0
+
+
 def test_day_loss_limit_and_reset():
     guard = Guard(cfg())
     state = AccountState(equity=10_000, day_start_equity=10_000, day="2026-01-01")

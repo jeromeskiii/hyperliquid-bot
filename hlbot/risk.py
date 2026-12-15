@@ -26,12 +26,19 @@ def round_size(size: float, sz_decimals: int) -> float:
 
 
 def round_price(price: float, sz_decimals: int, is_perp: bool = True) -> float:
-    """Hyperliquid: at most 5 significant figures and (6 - szDecimals) decimals."""
+    """Hyperliquid: at most 5 significant figures and (6 - szDecimals) decimals.
+
+    The significant-figure count is ``4 - floor(log10(price))`` decimals, which
+    goes *negative* for prices above 10,000 (so those round to tens/hundreds).
+    Clamping it at zero kept every price under $1 at four decimals: 0.006623
+    became 0.0066, and an entry and its stop could collapse onto the same tick,
+    which triggers the stop the moment it rests.
+    """
     if price <= 0:
         raise RiskError("price must be positive")
     max_decimals = 6 - sz_decimals if is_perp else 8 - sz_decimals
-    decimals = min(max_decimals, 5 - max(0, math.floor(math.log10(price))) - 1)
-    return round(price, max(0, decimals))
+    decimals = min(max_decimals, 4 - math.floor(math.log10(price)))
+    return round(price, decimals)
 
 
 def utc_day(ts_ms: int) -> str:

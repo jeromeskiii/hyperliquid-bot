@@ -60,8 +60,11 @@ class PaperBroker:
         self.state.position = None
         return fill
 
-    def check_candle(self, candle: Candle, funding_hour: float | None = None) -> Fill | None:
+    def check_candle(self, candle: Candle, funding_per_bar: float | None = None) -> Fill | None:
         """Apply funding then stop/TP against this candle, stop first.
+
+        ``funding_per_bar`` is the rate actually charged for this bar, not the
+        hourly rate: the caller scales an hourly rate by the bar length.
 
         A bar that opens beyond a level fills there, not at the level: the
         exchange trigger becomes a market order the moment it is breached, and
@@ -72,8 +75,8 @@ class PaperBroker:
         can matter.
         """
         pos = self.state.position
-        if funding_hour is not None and pos:
-            self.state.equity -= pos.notional * funding_hour * pos.side.sign
+        if funding_per_bar is not None and pos:
+            self.state.equity -= pos.notional * funding_per_bar * pos.side.sign
         if not pos:
             return None
         tp = pos.take_profit
@@ -251,6 +254,12 @@ class LiveBroker:
         return found
 
     def place_triggers(self, pos: Position) -> None:
+        """Rest the protective stop (and optional target) for ``pos``.
+
+        A refused stop is fatal on purpose: the engine flattens instead of
+        leaving the entry naked. A refused target only warns — the stop still
+        protects, so the target is dropped from state rather than chased.
+        """
         close_buy = pos.side is Side.SHORT
         stop_px = round_price(pos.stop, self.sz_decimals)
         self._check_sides(pos, stop_px)
@@ -258,12 +267,17 @@ class LiveBroker:
                                   {"trigger": {"triggerPx": stop_px, "isMarket": True, "tpsl": "sl"}},
                                   reduce_only=True)
         self.stop_oid = self._oid(res)
+        if self.stop_oid is None:
+            raise BrokerError(f"stop trigger not accepted: {res}")
         if pos.take_profit is not None:
             tp_px = round_price(pos.take_profit, self.sz_decimals)
             res = self.exchange.order(self.cfg.coin, close_buy, pos.size, tp_px,
                                       {"trigger": {"triggerPx": tp_px, "isMarket": True, "tpsl": "tp"}},
                                       reduce_only=True)
             self.tp_oid = self._oid(res)
+            if self.tp_oid is None:
+                print(f"warn: take-profit trigger not accepted, stop only: {res}")
+                pos.take_profit = None
 
     @staticmethod
     def _check_sides(pos: Position, stop_px: float) -> None:
@@ -421,7 +435,7 @@ class LiveBroker:
                 self.stop_oid = self.tp_oid = None
         return Fill(ts, pos.side, got, px, fee, reason, pnl - fee)
 
-    def check_candle(self, candle: Candle, funding_hour: float | None = None) -> Fill | None:
+    def check_candle(self, candle: Candle, funding_per_bar: float | None = None) -> Fill | None:
         """Local detection only: the exchange owns the actual trigger."""
         return None
 

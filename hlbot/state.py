@@ -13,12 +13,12 @@ from .models import AccountState, ExitReason, Fill, Position, Side
 
 def _fill_to_dict(fill: Fill) -> dict:
     return {"ts": fill.ts, "side": fill.side.value, "size": fill.size, "price": fill.price,
-            "fee": fill.fee, "reason": fill.reason}
+            "fee": fill.fee, "reason": fill.reason, "pnl": fill.pnl}
 
 
 def _fill_from_dict(raw: dict) -> Fill:
     return Fill(int(raw["ts"]), Side(raw["side"]), float(raw["size"]), float(raw["price"]),
-                float(raw["fee"]), str(raw["reason"]))
+                float(raw["fee"]), str(raw["reason"]), float(raw.get("pnl", 0.0)))
 
 
 def state_to_dict(state: AccountState) -> dict:

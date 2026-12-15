@@ -300,7 +300,7 @@ def test_live_opposite_signal_closes(tmp_path, monkeypatch):
 
     monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
     now = 1_800_000_000_000
-    c = cfg()
+    c = cfg(close_on_exit=True)
     info = Info(now - INTERVAL_MS["15m"])
     broker = LiveBroker(c, info, object(), "0xabc", 2)
     store = StateStore(tmp_path / "state.json")
@@ -484,3 +484,128 @@ def test_restart_keeps_a_spent_cooldown_spent(tmp_path, monkeypatch):
     assert engine.state.consecutive_losses == 1  # 4 losses, limit 3
     assert engine.state.cooldown_until == 0
     assert engine.guard.blocked(engine.state, now) is None
+
+
+def test_funding_is_prorated_to_the_bar_length(tmp_path):
+    # 15m bars: one hour is four bars, so a 4bps/h rate costs 1bp per bar.
+    now = 1_800_000_000_000
+    engine, broker, info = build(tmp_path, now)
+    broker.open(Side.LONG, 10, info.last_ts, 100.0)
+    engine.state.position.stop = 1.0
+    engine.state.last_candle_ts = info.last_ts
+    info.funding = lambda coin: 0.0004
+    before = engine.state.equity
+    notional = engine.state.position.notional
+    new_ts = info.last_ts + INTERVAL_MS["15m"]
+    info.candles = lambda *a: [Candle(info.last_ts, 100, 100, 100, 100),
+                               Candle(new_ts, 100, 100, 100, 100)]
+    engine.step(new_ts + INTERVAL_MS["15m"])
+    assert before - engine.state.equity == pytest.approx(notional * 0.0001)
+
+
+def test_open_survives_a_shutdown_during_the_fill(tmp_path):
+    now = 1_800_000_000_000
+    engine, broker, _ = build(tmp_path, now, close_on_exit=True)
+    original = broker.open
+
+    def open_then_stop(*args, **kwargs):
+        fill = original(*args, **kwargs)
+        engine.shutdown()  # SIGTERM lands between the fill and the stop anchor
+        return fill
+
+    broker.open = open_then_stop
+    assert engine.step(now) == "open:long:closed"
+    assert engine.state.position is None
+    assert engine.state.trades == 1
+
+
+def _live_broker_for_entry(tmp_path, monkeypatch, orders):
+    from hlbot.broker import LiveBroker
+
+    class Ex:
+        def __init__(self, *a, **k): pass
+        def update_leverage(self, *a, **k): pass
+        def market_open(self, coin, is_buy, size, price, slippage):
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": str(size), "avgPx": str(price)}}]}}}
+        def order(self, coin, is_buy, size, price, order_type, reduce_only=False):
+            orders.append(order_type)
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"resting": {"oid": 7}}]}}}
+        def cancel(self, *a, **k): pass
+        def market_close(self, coin, sz=None):
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": str(sz), "avgPx": "100"}}]}}}
+
+    class Info(FakeInfo):
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": "1000"}}
+        def user_abstraction(self, address): return "default"
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    now = 1_800_000_000_000
+    c = cfg(close_on_exit=True)
+    info = Info(now - INTERVAL_MS["15m"])
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    engine = Engine(c, info, broker, StateStore(tmp_path / "state.json"),
+                    FakeStrategy(), Guard(c), tmp_path, lambda message: None)
+    engine.state.equity = 1000.0
+    engine.state.day_start_equity = 1000.0
+    return engine, broker, now
+
+
+def test_shutdown_during_live_entry_places_no_orphan_triggers(tmp_path, monkeypatch):
+    orders: list = []
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, orders)
+    original = broker.open
+
+    def open_then_stop(*args, **kwargs):
+        fill = original(*args, **kwargs)
+        engine.shutdown()
+        return fill
+
+    broker.open = open_then_stop
+    assert engine.step(now) == "open:long:closed"
+    assert engine.state.position is None
+    assert orders == []  # nothing left resting for a position that is gone
+
+
+def test_exchange_close_sums_split_fill_chunks(tmp_path, monkeypatch):
+    from hlbot.broker import LiveBroker
+    from hlbot.models import Position
+
+    class Ex:
+        def __init__(self, *a, **k): pass
+        def update_leverage(self, *a, **k): pass
+
+    now = 1_800_000_100_000
+
+    class Info(FakeInfo):
+        def user_abstraction(self, address): return "default"
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": "24.45"}}
+        def user_fills(self, address):
+            return [
+                {"coin": "BTC", "time": now - 50_000, "dir": "Close Long",
+                 "px": "200", "sz": "1", "fee": "0.09", "closedPnl": "-9.0"},  # older trade
+                {"coin": "BTC", "time": now - 2_000, "dir": "Close Long",
+                 "px": "57.40", "sz": "0.6", "fee": "0.012", "closedPnl": "-0.03"},
+                {"coin": "BTC", "time": now - 1_000, "dir": "Close Long",
+                 "px": "57.30", "sz": "0.4", "fee": "0.008", "closedPnl": "-0.02"},
+            ]
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    c = cfg()
+    info = Info(now - INTERVAL_MS["15m"])
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    store = StateStore(tmp_path / "state.json")
+    engine = Engine(c, info, broker, store, FakeStrategy(), Guard(c), tmp_path, lambda m: None)
+    engine.state.equity = 24.71
+    engine.state.position = Position(Side.LONG, 1, 100.0, 99.0, 102.0, now - 60_000)
+    engine.step(now)
+    fill = engine.state.fills[-1]
+    assert fill.size == pytest.approx(1.0)
+    assert fill.price == pytest.approx(57.36)
+    assert fill.fee == pytest.approx(0.02)
+    assert fill.pnl == pytest.approx(-0.07)
+    assert engine.state.realized_pnl == pytest.approx(-0.07)

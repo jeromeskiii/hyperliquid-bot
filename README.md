@@ -103,7 +103,8 @@ Paper state lives in `data/<network>/<coin>/`. Paper equity starts at
 
 Reports return, buy-and-hold comparison, max drawdown, win rate, profit factor,
 expectancy in R, fees and an annualized Sharpe. Funding is an optional constant
-estimate, not historical funding. A bar that opens past the stop fills at the
+estimate, not historical funding; `--funding-bps-hour` is an hourly rate and each
+bar pays only its share of the hour. A bar that opens past the stop fills at the
 open, not at the stop price, the same way the exchange would. What is still
 optimistic: orders are assumed filled, queue position and partial fills are not
 modelled, and a limit is filled the moment it is touched.
@@ -165,9 +166,13 @@ Gate to funded mainnet, in order:
 
 ```sh
 hlbot halt      # create data/<network>/<coin>/KILL: no new entries
-hlbot resume    # remove it
+hlbot resume    # remove it, and clear a position-mismatch/equity halt in state
 hlbot heartbeat # exit 2 and alert if status.json is stale
 ```
+
+A position mismatch or exhausted equity is recorded in `state.json` and otherwise
+survives every restart; `resume` clears it too. Stop the loop first: a running
+loop keeps its own copy of the halt in memory and will rewrite the state file.
 
 `status.json` is written every loop. A live restart reads the exchange position
 and adopts it when it matches state; a mismatch halts instead of guessing. The
@@ -229,6 +234,15 @@ exchange position, and the exchange-side stop keeps working while it is down.
 - Exits are checked once per closed candle in paper/backtest. The live path relies
   on exchange trigger orders, which fire intrabar.
 - Stops are market triggers: fast moves can fill worse than the trigger.
+- A stop trigger the exchange refuses is treated as unprotected: the entry is
+  market-closed and the failure surfaced. A refused take-profit only warns and is
+  dropped; the stop stays.
+- Stops and targets are rounded to the exchange's price tick (five significant
+  figures, and at most `6 - szDecimals` decimals). A tick coarser than the stop
+  distance leaves the stop close to the entry, so placement warns when a level
+  lands on the wrong side.
+- A close can split into several IOC fills. Realized PnL and fee are summed over
+  every fill that makes up the position, not read from the last one.
 - One process per state directory, enforced by a directory lock. The lock is
   advisory and per-host; it cannot see a second host trading the same account.
 - Hyperliquid minimum order value is $10; orders below `min_notional_usd` are

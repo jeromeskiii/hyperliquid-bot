@@ -55,7 +55,10 @@ class Backtester:
     def __init__(self, cfg: Config, sz_decimals: int, funding_bps_hour: float = 0.0) -> None:
         self.cfg = cfg
         self.sz_decimals = sz_decimals
-        self.funding = funding_bps_hour / 10_000
+        self.funding_bps_hour = funding_bps_hour
+        # The estimate is per hour (as Hyperliquid settles it); a bar pays only
+        # its share of the hour, so a 5m bar pays a twelfth of the rate.
+        self.funding = funding_bps_hour / 10_000 * MINUTES[cfg.interval] / 60
         self.strategy = EmaAtrStrategy(cfg)
         self.guard = Guard(cfg)
 

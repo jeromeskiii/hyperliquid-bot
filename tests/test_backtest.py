@@ -51,6 +51,14 @@ def test_backtest_needs_warmup():
         Backtester(cfg(), 3).run(zigzag(10))
 
 
+def test_funding_is_prorated_to_the_bar_length():
+    # --funding-bps-hour is an hourly rate; a 5m bar pays a twelfth of it.
+    assert Backtester(cfg(interval="5m"), 3, 1.0).funding == pytest.approx(1 / 10_000 / 12)
+    assert Backtester(cfg(interval="1h"), 3, 1.0).funding == pytest.approx(1 / 10_000)
+    assert Backtester(cfg(interval="15m"), 3, 12.0).funding == pytest.approx(12 / 10_000 / 4)
+    assert Backtester(cfg(interval="1h"), 3, 0.0).funding == 0.0
+
+
 def test_backtest_halts_on_catastrophic_loss():
     candles = zigzag()
     result = Backtester(cfg(risk_per_trade_pct=10, max_leverage=10), 3).run(candles)

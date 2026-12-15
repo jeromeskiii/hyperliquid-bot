@@ -470,3 +470,38 @@ def test_place_triggers_is_quiet_when_sides_are_right(patched, capsys):
     broker.attach(AccountState(equity=10_000, day_start_equity=10_000))
     broker.place_triggers(Position(Side.SHORT, 0.7, 56.311, 56.656, 55.621, 0))
     assert "warn" not in capsys.readouterr().out
+
+
+def _refusing_order_broker(monkeypatch, refuse_calls):
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    broker.attach(AccountState(equity=10_000, day_start_equity=10_000))
+    original = broker.exchange.order
+    calls = []
+
+    def order(*args, **kwargs):
+        calls.append(1)
+        if len(calls) in refuse_calls:
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"error": "Reduce only order would increase position"}]}}}
+        return original(*args, **kwargs)
+
+    broker.exchange.order = order
+    return broker
+
+
+def test_refused_stop_trigger_raises(patched):
+    broker = _refusing_order_broker(patched, {1})
+    pos = Position(Side.LONG, 1.0, 100.0, 99.0, 102.0, 0)
+    with pytest.raises(BrokerError, match="stop trigger not accepted"):
+        broker.place_triggers(pos)
+    assert broker.stop_oid is None
+
+
+def test_refused_take_profit_warns_and_keeps_the_stop(patched, capsys):
+    broker = _refusing_order_broker(patched, {2})
+    pos = Position(Side.LONG, 1.0, 100.0, 99.0, 102.0, 0)
+    broker.place_triggers(pos)
+    assert broker.stop_oid is not None
+    assert broker.tp_oid is None
+    assert pos.take_profit is None  # dropped so the close path stops chasing it
+    assert "take-profit trigger not accepted" in capsys.readouterr().out

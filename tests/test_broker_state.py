@@ -125,7 +125,7 @@ def test_funding_long_pays_positive_rate():
     broker = PaperBroker(cfg(), 3, st)
     broker.open(Side.LONG, 10, 1, 100.0)
     before = st.equity
-    broker.check_candle(Candle(2, 100, 100.5, 99.5, 100), funding_hour=0.0001)
+    broker.check_candle(Candle(2, 100, 100.5, 99.5, 100), funding_per_bar=0.0001)
     assert st.equity == pytest.approx(before - 10 * 100.1 * 0.0001)
 
 
@@ -155,3 +155,14 @@ def test_corrupt_state_raises(tmp_path):
     path.write_text("{nope")
     with pytest.raises(RuntimeError, match="unreadable state"):
         StateStore(path).load(1)
+
+
+def test_fill_pnl_survives_a_round_trip(tmp_path):
+    st = state()
+    broker = PaperBroker(cfg(), 3, st)
+    broker.open(Side.LONG, 1, 1, 100.0)
+    st.position.stop = 99.0
+    fill = broker.close(2, 101.0, "manual")
+    store = StateStore(tmp_path / "state.json")
+    store.save(st)
+    assert store.load(1).fills[-1].pnl == pytest.approx(fill.pnl)

@@ -182,6 +182,36 @@ class Engine:
         elif losses:
             self.log(f"restored loss streak {losses}")
 
+    def _closed_fill_totals(self, pos: Position, mark: float) -> tuple[float, float, float, float] | None:
+        """Realized PnL, size, average price and fee of the fills that closed ``pos``.
+
+        A market close is IOC and splits into several fills, so the single
+        newest close record understates both the PnL and the fee. Walk back from
+        the newest close until the position's own size is covered; anything
+        older (a previous trade inside the same time window) falls outside that
+        size and is ignored. ``None`` when no close fill can be found.
+        """
+        fills = self.info.user_fills(self.broker.address)
+        closed = sorted(
+            (f for f in fills
+             if f.get("coin") == self.cfg.coin
+             and int(f.get("time", 0)) >= pos.opened_ts
+             and str(f.get("dir", "")).startswith("Close")),
+            key=lambda f: int(f["time"]), reverse=True)
+        got = pnl = fee = notional = 0.0
+        for fill in closed:
+            sz = float(fill.get("sz", 0) or 0)
+            got += sz
+            pnl += float(fill.get("closedPnl", 0) or 0)
+            fee += abs(float(fill.get("fee", 0) or 0))
+            notional += sz * float(fill.get("px", 0) or 0)
+            if got >= pos.size - 1e-12:
+                break
+        if got <= 0:
+            return None
+        size = min(got, pos.size)
+        return pnl - fee, size, (notional / got if notional else mark), fee
+
     def _check_live_closed(self, now_ms: int, mark: float, prior_equity: float) -> bool:
         if not isinstance(self.broker, LiveBroker) or not self.state.position:
             return False
@@ -201,21 +231,14 @@ class Engine:
             equity = self.state.equity
         pnl = equity - prior_equity
         px, sz, fee = mark, pos.size, 0.0
-        # Prefer the exchange fill record: its closedPnl and fee are exact and
-        # not polluted by deposits or funding.
+        # Prefer the exchange fill records: closedPnl and fee are exact and not
+        # polluted by deposits or funding.
         try:
-            fills = self.info.user_fills(self.broker.address)
-            closed = [f for f in fills
-                      if f.get("coin") == self.cfg.coin
-                      and int(f.get("time", 0)) >= pos.opened_ts
-                      and str(f.get("dir", "")).startswith("Close")]
-            if closed:
-                last = max(closed, key=lambda f: int(f["time"]))
-                px, sz = float(last["px"]), float(last["sz"])
-                fee = abs(float(last.get("fee", 0)))
-                pnl = float(last.get("closedPnl", 0)) - fee
+            recorded = self._closed_fill_totals(pos, mark)
         except Exception:
-            pass
+            recorded = None
+        if recorded is not None:
+            pnl, sz, px, fee = recorded
         self.state.equity = equity
         if pos.side is Side.LONG:
             reason = (ExitReason.STOP.value if mark <= pos.stop
@@ -273,8 +296,13 @@ class Engine:
             self.state.last_candle_ts = latest.ts
 
         if self.state.position:
-            funding_rate = (self.info.funding(self.cfg.coin)
-                            if isinstance(self.broker, PaperBroker) and unseen else None)
+            # info.funding() is an hourly rate; each bar pays its share of the
+            # hour, however wide the bar is (a 5m bar pays one twelfth).
+            funding_rate = None
+            if isinstance(self.broker, PaperBroker) and unseen:
+                hourly = self.info.funding(self.cfg.coin)
+                if hourly is not None:
+                    funding_rate = hourly * interval_ms / 3_600_000
             for candle in (unseen or [latest]):
                 fresh = candle.ts > previous_last
                 funding = funding_rate if fresh else None
@@ -301,7 +329,11 @@ class Engine:
                 if sizing:
                     fill = self.broker.open(signal.side, sizing.size, latest.ts, mark)
                     pos = self.state.position
-                    assert pos is not None
+                    if pos is None:
+                        # Shutdown (SIGTERM) flattened the entry before its
+                        # stops existed; close_on_exit already booked it.
+                        self.write_status(blocked, mark)
+                        return f"open:{signal.side.value}:closed"
                     # Anchor the stop/TP to the actual fill, not the pre-trade
                     # reference, so slippage cannot shrink the R multiple.
                     distance = signal.atr * self.cfg.stop_atr
@@ -309,7 +341,9 @@ class Engine:
                     pos.take_profit = (None if self.cfg.take_profit_r <= 0 else
                                        fill.price + distance * self.cfg.take_profit_r if signal.side is Side.LONG
                                        else fill.price - distance * self.cfg.take_profit_r)
-                    if isinstance(self.broker, LiveBroker):
+                    # A shutdown between the fill and here leaves a detached
+                    # position: resting triggers for it would outlive it.
+                    if isinstance(self.broker, LiveBroker) and self.state.position is pos:
                         try:
                             self.broker.place_triggers(pos)
                         except Exception:
