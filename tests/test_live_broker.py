@@ -180,12 +180,53 @@ def test_rejected_close_restores_triggers_after_confirmed_cancellation(patched):
     assert broker.tp_oid == 105
 
 
+def test_close_transport_error_when_exchange_flat_does_not_restore_triggers(patched):
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    state = AccountState(equity=10_000)
+    broker.attach(state)
+    broker.open(Side.LONG, 1, 1, 100)
+    state.position.stop, state.position.take_profit = 99, 102
+    broker.place_triggers(state.position)
+    before = len(broker.exchange.orders)
+    broker.exchange.market_close = lambda *a: (_ for _ in ()).throw(RuntimeError("timeout"))
+    with pytest.raises(BrokerError, match="exchange is flat"):
+        broker.close(2, 101, "signal")
+    assert len(broker.exchange.orders) == before
+    assert broker.stop_oid is None and broker.tp_oid is None
+    assert state.halted_reason and "uncertain" in state.halted_reason
+
+
+def test_close_transport_error_restores_only_when_position_is_unchanged(patched):
+    info = FakeInfo(positions=[{"position": {"coin": "BTC", "szi": "1", "entryPx": "100.5"}}])
+    broker = LiveBroker(cfg(), info, object(), "0xabc", 3)
+    state = AccountState(equity=10_000)
+    broker.attach(state)
+    broker.open(Side.LONG, 1, 1, 100)
+    state.position.stop, state.position.take_profit = 99, 102
+    broker.place_triggers(state.position)
+    broker.exchange.market_close = lambda *a: (_ for _ in ()).throw(RuntimeError("timeout"))
+    with pytest.raises(RuntimeError, match="timeout"):
+        broker.close(2, 101, "signal")
+    assert broker.stop_oid == 104 and broker.tp_oid == 105
+
+
 def test_rejected_entry_raises(patched):
     broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
     broker.exchange.market_open = lambda *a, **k: {"status": "ok", "response": {"data": {"statuses": [
         {"error": "Insufficient margin"}]}}}
     with pytest.raises(BrokerError, match="not filled"):
         broker.open(Side.LONG, 1, 1, 100.0)
+
+
+def test_entry_transport_error_halts_until_reconciled(patched):
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    state = AccountState(equity=10_000)
+    broker.attach(state)
+    broker.exchange.market_open = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("timeout"))
+    with pytest.raises(BrokerError, match="entry outcome uncertain"):
+        broker.open(Side.LONG, 1, 1, 100)
+    assert state.position is None
+    assert state.halted_reason == "entry outcome uncertain: timeout"
 
 
 def test_reconcile_detects_foreign_position(patched):
@@ -325,6 +366,17 @@ def test_materialize_cancel_exception_fails_closed(patched):
     with pytest.raises(BrokerError, match="could not cancel materializing order 777"):
         broker.open(Side.LONG, 0.2, 1, 100.0)
     assert broker.exchange.market_opens == 1
+
+
+def test_materialize_cancel_error_halts_future_entries(patched):
+    broker = _rejecting_broker(
+        lambda: {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 777}}]}}},
+        lambda: (_ for _ in ()).throw(RuntimeError("timeout")))
+    state = AccountState(equity=100)
+    broker.attach(state)
+    with pytest.raises(BrokerError, match="could not cancel"):
+        broker.open(Side.LONG, 0.2, 1, 100)
+    assert state.halted_reason and "cancellation uncertain" in state.halted_reason
 
 
 def test_recover_triggers_classifies_long_stop_and_tp(patched):
@@ -502,6 +554,25 @@ def test_refused_stop_trigger_raises(patched):
     with pytest.raises(BrokerError, match="stop trigger not accepted"):
         broker.place_triggers(pos)
     assert broker.stop_oid is None
+
+
+def test_filled_trigger_is_not_treated_as_a_resting_stop(patched):
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    broker.attach(AccountState(equity=10_000))
+    broker.exchange.order = lambda *a, **k: {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": 42, "totalSz": "1", "avgPx": "99"}}]}}}
+    with pytest.raises(BrokerError, match="stop trigger filled on placement"):
+        broker.place_triggers(Position(Side.LONG, 1, 100, 99, 102))
+    assert broker.stop_oid is None
+
+
+def test_partly_filled_trigger_is_not_treated_as_full_protection(patched):
+    broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
+    broker.attach(AccountState(equity=10_000))
+    broker.exchange.order = lambda *a, **k: {"status": "ok", "response": {"data": {"statuses": [
+        {"resting": {"oid": 42}}, {"filled": {"oid": 43, "totalSz": "0.5", "avgPx": "99"}}]}}}
+    with pytest.raises(BrokerError, match="stop trigger filled"):
+        broker.place_triggers(Position(Side.LONG, 1, 100, 99, 102))
 
 
 def test_refused_take_profit_warns_and_keeps_the_stop(patched, capsys):

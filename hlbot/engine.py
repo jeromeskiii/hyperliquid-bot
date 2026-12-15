@@ -198,6 +198,16 @@ class Engine:
              and int(f.get("time", 0)) >= pos.opened_ts
              and str(f.get("dir", "")).startswith("Close")),
             key=lambda f: int(f["time"]), reverse=True)
+        known = {oid for oid in (self.broker.stop_oid, self.broker.tp_oid) if oid is not None}
+        if known and any(f.get("oid") is not None for f in closed):
+            # A later manual trade on the same coin can be newer than this
+            # position's exit. Prefer the known exchange trigger order IDs.
+            known_ids = {str(oid) for oid in known}
+            closed = [f for f in closed if str(f.get("oid")) in known_ids]
+        elif closed and closed[0].get("oid") is not None:
+            # Without a known trigger, never mix independent close orders.
+            latest_oid = closed[0]["oid"]
+            closed = [f for f in closed if f.get("oid") == latest_oid]
         got = pnl = fee = notional = 0.0
         for fill in closed:
             sz = float(fill.get("sz", 0) or 0)
@@ -207,10 +217,9 @@ class Engine:
             notional += sz * float(fill.get("px", 0) or 0)
             if got >= pos.size - 1e-12:
                 break
-        if got <= 0:
+        if abs(got - pos.size) > 10**-self.sz_decimals / 2:
             return None
-        size = min(got, pos.size)
-        return pnl - fee, size, (notional / got if notional else mark), fee
+        return pnl - fee, got, (notional / got if notional else mark), fee
 
     def _check_live_closed(self, now_ms: int, mark: float, prior_equity: float) -> bool:
         if not isinstance(self.broker, LiveBroker) or not self.state.position:
@@ -239,6 +248,10 @@ class Engine:
             recorded = None
         if recorded is not None:
             pnl, sz, px, fee = recorded
+        else:
+            # An equity delta includes funding/deposits and cannot substitute
+            # for a complete set of exchange fills. Do not re-enter automatically.
+            self.state.halted_reason = "exchange close fills missing or incomplete; inspect"
         self.state.equity = equity
         if pos.side is Side.LONG:
             reason = (ExitReason.STOP.value if mark <= pos.stop
@@ -346,9 +359,60 @@ class Engine:
                     if isinstance(self.broker, LiveBroker) and self.state.position is pos:
                         try:
                             self.broker.place_triggers(pos)
-                        except Exception:
-                            # An unprotected live position is worse than a
-                            # flattened one; close before surfacing the failure.
+                        except Exception as error:
+                            # A trigger can fill immediately, or the order
+                            # response can be lost. Do not send a second close
+                            # until the exchange confirms what remains.
+                            try:
+                                exchange_pos = self.broker.reconcile()
+                            except Exception as lookup_error:
+                                self.state.halted_reason = f"trigger placement uncertain: {lookup_error}"
+                                self.store.save(self.state)
+                                raise BrokerError(self.state.halted_reason) from error
+                            if exchange_pos is None:
+                                try:
+                                    orders = self.info.frontend_open_orders(self.broker.address)
+                                    for order in orders:
+                                        if (order.get("coin") != self.cfg.coin
+                                                or not order.get("isTrigger")
+                                                or not order.get("reduceOnly")):
+                                            continue
+                                        res = self.broker.exchange.cancel(self.cfg.coin, int(order["oid"]))
+                                        if (res.get("status") != "ok"
+                                                or res.get("response", {}).get("data", {}).get("statuses")
+                                                != ["success"]):
+                                            raise BrokerError(f"orphan trigger cancellation not confirmed: {res}")
+                                except Exception as cleanup_error:
+                                    self.state.halted_reason = f"trigger cleanup uncertain: {cleanup_error}"
+                                    self.store.save(self.state)
+                                    raise BrokerError(self.state.halted_reason) from error
+                                if self._check_live_closed(now_ms, mark, self.state.equity):
+                                    self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
+                                    return "exchange-close"
+                                self.state.halted_reason = "trigger placement uncertain: exchange state unreadable"
+                                self.store.save(self.state)
+                                raise BrokerError(self.state.halted_reason) from error
+                            ex = exchange_pos["position"]
+                            if ((float(ex["szi"]) > 0) != (pos.side is Side.LONG)
+                                    or abs(abs(float(ex["szi"])) - pos.size) > 10**-self.sz_decimals):
+                                self.state.halted_reason = "trigger placement uncertain: position changed"
+                                self.store.save(self.state)
+                                raise BrokerError(self.state.halted_reason) from error
+                            try:
+                                orders = self.info.frontend_open_orders(self.broker.address)
+                            except Exception as lookup_error:
+                                self.state.halted_reason = f"trigger orders uncertain: {lookup_error}"
+                                self.store.save(self.state)
+                                raise BrokerError(self.state.halted_reason) from error
+                            triggers = [o for o in orders if o.get("coin") == self.cfg.coin
+                                        and o.get("isTrigger") and o.get("reduceOnly")]
+                            if len(triggers) > 2 or any(o.get("oid") is None for o in triggers):
+                                self.state.halted_reason = "trigger orders uncertain: inspect resting orders"
+                                self.store.save(self.state)
+                                raise BrokerError(self.state.halted_reason) from error
+                            self.broker.recover_triggers(pos, triggers)
+                            # A rejected stop with the original position still
+                            # open is unprotected; flatten before propagating.
                             closed = self.broker.close(latest.ts, fill.price, ExitReason.GUARD.value)
                             self._after_close(closed.pnl, latest.ts)
                             raise
@@ -378,25 +442,34 @@ class Engine:
         return True
 
     def run(self, once: bool = False) -> None:
-        self.reconcile_start()
-        while not self.stopping:
-            try:
-                outcome = self.step()
-                self.store.save(self.state)
-                if outcome not in {"hold", "flat"}:
-                    self.log(outcome)
-            except (ApiError, BrokerError) as error:
-                self.log(f"error: {error}")
-                now = int(time.time() * 1000)
-                self.write_status(self.guard.blocked(self.state, now, self.kill_file.exists()),
-                                  None, str(error))
-            if once:
-                return
-            time.sleep(self.cfg.poll_seconds)
+        try:
+            self.reconcile_start()
+            while not self.stopping:
+                try:
+                    outcome = self.step()
+                    self.store.save(self.state)
+                    if outcome not in {"hold", "flat"}:
+                        self.log(outcome)
+                except (ApiError, BrokerError) as error:
+                    self.log(f"error: {error}")
+                    now = int(time.time() * 1000)
+                    self.write_status(self.guard.blocked(self.state, now, self.kill_file.exists()),
+                                      None, str(error))
+                    self.store.save(self.state)
+                if once:
+                    return
+                if not self.stopping:
+                    time.sleep(self.cfg.poll_seconds)
+        finally:
+            if self.stopping:
+                self.shutdown()
 
     def shutdown(self) -> None:
         self.stopping = True
         if self.cfg.close_on_exit and self.state.position:
+            if self.state.halted_reason and "uncertain" in self.state.halted_reason:
+                self.log("shutdown close skipped: exchange order state uncertain; inspect position and triggers")
+                return
             now_ms = int(time.time() * 1000)
             try:
                 fill = self.broker.close(now_ms, self._mark(), ExitReason.SHUTDOWN.value)

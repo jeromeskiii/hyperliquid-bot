@@ -8,7 +8,7 @@ from hlbot.config import Config
 from hlbot.engine import INTERVAL_MS, Engine
 from hlbot.models import Candle, Side, Signal
 from hlbot.risk import Guard, utc_day
-from hlbot.broker import PaperBroker
+from hlbot.broker import BrokerError, PaperBroker
 from hlbot.state import StateStore
 
 
@@ -541,6 +541,7 @@ def _live_broker_for_entry(tmp_path, monkeypatch, orders):
         def user_state(self, address):
             return {"assetPositions": [], "marginSummary": {"accountValue": "1000"}}
         def user_abstraction(self, address): return "default"
+        def frontend_open_orders(self, address): return []
 
     monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
     now = 1_800_000_000_000
@@ -568,6 +569,112 @@ def test_shutdown_during_live_entry_places_no_orphan_triggers(tmp_path, monkeypa
     assert engine.step(now) == "open:long:closed"
     assert engine.state.position is None
     assert orders == []  # nothing left resting for a position that is gone
+
+
+def test_requested_shutdown_waits_for_live_entry_triggers(tmp_path, monkeypatch):
+    orders: list = []
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, orders)
+    original_open = broker.open
+    original_step = engine.step
+    events = []
+
+    def open_then_request_stop(*args, **kwargs):
+        fill = original_open(*args, **kwargs)
+        engine.stopping = True  # the CLI signal handler's only mutation
+        return fill
+
+    broker.open = open_then_request_stop
+    broker.exchange.cancel = lambda *a: {"status": "ok", "response": {"data": {"statuses": ["success"]}}}
+    broker.exchange.market_close = lambda *a: (
+        events.append("close") or {"status": "ok", "response": {"data": {"statuses": [
+            {"filled": {"totalSz": str(a[1]), "avgPx": "100"}}]}}})
+    engine.step = lambda: original_step(now)
+    engine.run(once=True)
+    assert len(orders) == 2  # both triggers were placed before the close
+    assert events == ["close"]
+    assert engine.state.position is None
+
+
+def test_filled_stop_does_not_market_close_again(tmp_path, monkeypatch):
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, [])
+    broker.exchange.order = lambda *a, **k: {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": 42, "totalSz": "5", "avgPx": "99"}}]}}}
+    broker.exchange.market_close = lambda *a: pytest.fail("must not send another close")
+    assert engine.step(now) == "exchange-close"
+    assert engine.state.position is None
+
+
+def test_filled_target_cancels_orphan_stop(tmp_path, monkeypatch):
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, [])
+    calls = []
+
+    def order(coin, buy, size, price, order_type, reduce_only=False):
+        if order_type["trigger"]["tpsl"] == "sl":
+            return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 7}}]}}}
+        return {"status": "ok", "response": {"data": {"statuses": [
+            {"filled": {"oid": 8, "totalSz": str(size), "avgPx": str(price)}}]}}}
+
+    broker.exchange.order = order
+    broker.exchange.cancel = lambda coin, oid: (
+        calls.append(oid) or {"status": "ok", "response": {"data": {"statuses": ["success"]}}})
+    engine.info.frontend_open_orders = lambda address: [
+        {"coin": "BTC", "oid": 7, "isTrigger": True, "reduceOnly": True}]
+    broker.exchange.market_close = lambda *a: pytest.fail("already flat")
+    assert engine.step(now) == "exchange-close"
+    assert calls == [7]
+    assert engine.state.position is None
+
+
+def test_lost_trigger_response_recovers_order_before_flattening(tmp_path, monkeypatch):
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, [])
+    cancelled = []
+
+    def user_state(address):
+        pos = engine.state.position
+        positions = [] if pos is None else [{"position": {
+            "coin": "BTC", "szi": str(pos.size), "entryPx": str(pos.entry)}}]
+        return {"assetPositions": positions, "marginSummary": {"accountValue": "1000"}}
+
+    def lost_response(*a, **k):
+        raise RuntimeError("response lost after stop rested")
+
+    engine.info.user_state = user_state
+    engine.info.frontend_open_orders = lambda address: [
+        {"coin": "BTC", "oid": 42, "isTrigger": True, "reduceOnly": True,
+         "triggerPx": "98", "sz": "5"}]
+    broker.exchange.order = lost_response
+    broker.exchange.cancel = lambda coin, oid: (
+        cancelled.append(oid) or {"status": "ok", "response": {"data": {"statuses": ["success"]}}})
+    with pytest.raises(RuntimeError, match="response lost"):
+        engine.step(now)
+    assert cancelled == [42]
+    assert engine.state.position is None
+
+
+def test_unknown_trigger_orders_halt_without_another_close(tmp_path, monkeypatch):
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, [])
+    engine.info.user_state = lambda address: {"assetPositions": [
+        {"position": {"coin": "BTC", "szi": "5", "entryPx": "100"}}],
+        "marginSummary": {"accountValue": "1000"}}
+    broker.exchange.order = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("response lost"))
+    engine.info.frontend_open_orders = lambda address: (_ for _ in ()).throw(RuntimeError("offline"))
+    broker.exchange.market_close = lambda *a: pytest.fail("must not close with unknown triggers")
+    with pytest.raises(BrokerError, match="trigger orders uncertain"):
+        engine.step(now)
+    assert engine.state.position is not None
+    assert engine.state.halted_reason and "uncertain" in engine.state.halted_reason
+    engine.shutdown()
+    assert engine.state.position is not None
+
+
+def test_lost_entry_response_persists_halt(tmp_path, monkeypatch):
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, [])
+    broker.exchange.market_open = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("timeout"))
+    original_step = engine.step
+    engine.step = lambda: original_step(now)
+    engine.run(once=True)
+    assert engine.state.position is None
+    assert "entry outcome uncertain" in engine.store.load(1000).halted_reason
 
 
 def test_exchange_close_sums_split_fill_chunks(tmp_path, monkeypatch):
@@ -609,3 +716,40 @@ def test_exchange_close_sums_split_fill_chunks(tmp_path, monkeypatch):
     assert fill.fee == pytest.approx(0.02)
     assert fill.pnl == pytest.approx(-0.07)
     assert engine.state.realized_pnl == pytest.approx(-0.07)
+
+
+def test_close_fill_matching_rejects_incomplete_or_unrelated_orders(tmp_path, monkeypatch):
+    from hlbot.models import Position
+
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, [])
+    pos = Position(Side.LONG, 1, 100, 99, 102, now - 60_000)
+    broker.stop_oid = 42
+    engine.info.user_fills = lambda address: [
+        {"coin": "BTC", "time": now - 2_000, "dir": "Close Long", "oid": 42,
+         "sz": "0.4", "px": "99", "fee": "0.01", "closedPnl": "-0.1"},
+        {"coin": "BTC", "time": now - 1_000, "dir": "Close Long", "oid": 77,
+         "sz": "1", "px": "101", "fee": "0.02", "closedPnl": "1"},
+    ]
+    assert engine._closed_fill_totals(pos, 100) is None
+    engine.info.user_fills = lambda address: [
+        {"coin": "BTC", "time": now - 2_000, "dir": "Close Long", "oid": 42,
+         "sz": "0.6", "px": "99", "fee": "0.01", "closedPnl": "-0.1"},
+        {"coin": "BTC", "time": now - 1_000, "dir": "Close Long", "oid": 42,
+         "sz": "0.4", "px": "98", "fee": "0.01", "closedPnl": "-0.2"},
+    ]
+    assert engine._closed_fill_totals(pos, 100)[0] == pytest.approx(-0.32)
+
+
+def test_missing_exchange_close_fills_halts_new_entries(tmp_path, monkeypatch):
+    from hlbot.models import Position
+
+    engine, broker, now = _live_broker_for_entry(tmp_path, monkeypatch, [])
+    broker.stop_oid = 42
+    engine.state.position = Position(Side.LONG, 1, 100, 99, 102, now - 60_000)
+    engine.info.user_fills = lambda address: [
+        {"coin": "BTC", "time": now - 1_000, "dir": "Close Long", "oid": 42,
+         "sz": "0.4", "px": "99", "fee": "0.01", "closedPnl": "-0.1"}]
+    assert engine.step(now) == "exchange-close"
+    assert engine.state.position is None
+    assert engine.state.halted_reason == "exchange close fills missing or incomplete; inspect"
+    assert engine.guard.blocked(engine.state, now) == engine.state.halted_reason

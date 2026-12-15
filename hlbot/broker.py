@@ -221,7 +221,7 @@ class LiveBroker:
                 last_loss = int(fill.get("time", 0))
         return {"day_open": day_open, "trailing_losses": losses, "last_loss_ms": last_loss}
 
-    def recover_triggers(self, pos: Position) -> int:
+    def recover_triggers(self, pos: Position, orders: list[dict] | None = None) -> int:
         """Re-learn the resting exchange stop/TP after a restart.
 
         ``stop_oid``/``tp_oid`` live only in memory, so a restarted process that
@@ -230,10 +230,11 @@ class LiveBroker:
         reduce-only trigger orders and classify by which side of entry they sit
         on. Returns how many triggers were found (0 = position unprotected).
         """
-        try:
-            orders = self.info.frontend_open_orders(self.address)
-        except Exception:
-            return 0
+        if orders is None:
+            try:
+                orders = self.info.frontend_open_orders(self.address)
+            except Exception:
+                return 0
         entry = pos.entry
         found = 0
         for order in orders:
@@ -272,6 +273,8 @@ class LiveBroker:
         res = self.exchange.order(self.cfg.coin, close_buy, pos.size, stop_px,
                                   {"trigger": {"triggerPx": stop_px, "isMarket": True, "tpsl": "sl"}},
                                   reduce_only=True)
+        if any("filled" in status for status in self._statuses(res)):
+            raise BrokerError(f"stop trigger filled on placement: {res}")
         self.stop_oid = self._oid(res)
         if self.stop_oid is None:
             raise BrokerError(f"stop trigger not accepted: {res}")
@@ -282,6 +285,8 @@ class LiveBroker:
                                       reduce_only=True)
             self.tp_oid = self._oid(res)
             if self.tp_oid is None:
+                if any("filled" in status for status in self._statuses(res)):
+                    raise BrokerError(f"take-profit trigger filled on placement: {res}")
                 print(f"warn: take-profit trigger not accepted, stop only: {res}")
                 pos.take_profit = None
 
@@ -315,13 +320,18 @@ class LiveBroker:
         for status in self._statuses(res):
             if "resting" in status:
                 return int(status["resting"]["oid"])
-            if "filled" in status:
-                return int(status["filled"].get("oid", 0)) or None
         return None
 
     def _open_once(self, side: Side, size: float, ref_price: float) -> dict:
-        return self.exchange.market_open(self.cfg.coin, side is Side.LONG, size, ref_price,
-                                         slippage=max(0.005, self.cfg.slippage_bps / 10_000))
+        try:
+            return self.exchange.market_open(self.cfg.coin, side is Side.LONG, size, ref_price,
+                                             slippage=max(0.005, self.cfg.slippage_bps / 10_000))
+        except Exception as error:
+            # A lost response might still have opened a position. Never retry
+            # on the next signal until a human checks the exchange and state.
+            if self.state is not None:
+                self.state.halted_reason = f"entry outcome uncertain: {error}"
+            raise BrokerError(f"entry outcome uncertain: {error}") from error
 
     def _materialize(self, side: Side, size: float, ref_price: float) -> None:
         """Rest and cancel a far limit so collateral is held for perp once.
@@ -334,8 +344,13 @@ class LiveBroker:
         because a second entry would silently double the position.
         """
         far = ref_price * (0.95 if side is Side.LONG else 1.05)
-        res = self.exchange.order(self.cfg.coin, side is Side.LONG, size, round_price(far, self.sz_decimals),
-                                  {"limit": {"tif": "Gtc"}})
+        try:
+            res = self.exchange.order(self.cfg.coin, side is Side.LONG, size,
+                                      round_price(far, self.sz_decimals), {"limit": {"tif": "Gtc"}})
+        except Exception as error:
+            if self.state is not None:
+                self.state.halted_reason = f"materializing order uncertain: {error}"
+            raise BrokerError(f"materializing order uncertain: {error}") from error
         statuses = self._statuses(res)
         if any("filled" in status for status in statuses):
             raise BrokerError(f"materializing order filled before the retry: {statuses}")
@@ -346,9 +361,13 @@ class LiveBroker:
         try:
             cancel = self.exchange.cancel(self.cfg.coin, oid)
         except Exception as error:
+            if self.state is not None:
+                self.state.halted_reason = f"materializing order {oid} cancellation uncertain: {error}"
             raise BrokerError(f"could not cancel materializing order {oid}: {error}") from error
         cancelled = cancel.get("response", {}).get("data", {}).get("statuses") or []
         if "success" not in cancelled:
+            if self.state is not None:
+                self.state.halted_reason = f"materializing order {oid} cancellation uncertain"
             still_open = {int(order["oid"]) for order in self.info.frontend_open_orders(self.address)}
             detail = "still resting" if oid in still_open else "gone, likely filled"
             raise BrokerError(f"materializing order {oid} not cancelled ({detail}): {cancel}")
@@ -412,8 +431,23 @@ class LiveBroker:
             if not filled:
                 raise BrokerError(f"close not filled: {statuses}")
         except Exception as error:
-            # A transport error, rejected response, or missing fill all leave
-            # the local position open. Restore protection before surfacing it.
+            # A transport error does not prove whether the close filled. A
+            # rejected response does, so only reconcile ambiguous outcomes.
+            if not isinstance(error, BrokerError):
+                try:
+                    exchange_pos = self.reconcile()
+                except Exception as lookup_error:
+                    self.state.halted_reason = f"close outcome uncertain: {lookup_error}"
+                    raise BrokerError(self.state.halted_reason) from error
+                if exchange_pos is None:
+                    self.state.halted_reason = "close outcome uncertain: exchange is flat; reconcile fills"
+                    raise BrokerError(self.state.halted_reason) from error
+                ex = exchange_pos["position"]
+                if ((float(ex["szi"]) > 0) != (pos.side is Side.LONG)
+                        or abs(abs(float(ex["szi"])) - pos.size) > 10**-self.sz_decimals):
+                    self.state.halted_reason = "close outcome uncertain: position changed"
+                    raise BrokerError(self.state.halted_reason) from error
+            # The exchange confirms the original position remains open.
             try:
                 self.place_triggers(pos)
             except Exception as protection_error:

@@ -226,29 +226,26 @@ exchange position, and the exchange-side stop keeps working while it is down.
 
 ### Remaining risks / known limitations
 
-- **Critical — live process uses older code.** Changes in this checkout do not
-  update a running process. It was not restarted because shutdown may close a
-  live position. Follow up by reviewing the position and deployment before a
-  controlled restart.
-- **High — shutdown can interrupt order placement.** A signal can arrive during
-  a signed exchange request, leaving an uncertain result or orphaned triggers.
-  A full order-lifecycle redesign was not included in this focused follow-up.
-  Follow up with deferred shutdown and exchange reconciliation, tested on testnet.
-- **High — close-fill matching is approximate.** Recent fills are matched by
-  coin, time and size, which can include unrelated trades or incomplete fills.
-  It was not redesigned without a reliable trade identifier. Follow up with
-  exchange order IDs and explicit handling of incomplete history.
-- **High — trigger responses may be ambiguous.** A filled trigger response is
-  not a resting protective stop, and transport failures can leave unknown order
-  state. Changing live recovery requires reconciliation beyond this follow-up.
-  Test and reconcile exchange positions and orders before further trading.
-- **Medium — previous performance estimates need revalidation.** Funding is a
-  per-bar approximation and past cross-check results predate its correction.
-  Re-run the comparison with current code and independently verified inputs.
-- **Medium — integer prices may be over-rounded.** Hyperliquid permits integer
-  prices with more than five significant figures, while the current rounding
-  function rounds them. This follow-up did not change execution pricing; verify
-  exchange precision rules and add regression tests before changing it.
+- **Critical — a running live process keeps its loaded code.** Deploying source
+  does not reload it. No live job was restarted: `close_on_exit = true` can
+  market-close an open position. Inspect the exchange position, stop/TP and
+  state; perform a controlled restart when flat and verify `hlbot status`.
+- **High — exchange state can be delayed or unavailable.** The new order
+  reconciliation halts when a trigger response is ambiguous, but an API read
+  could briefly lag a fill, and a machine crash may interrupt the sequence.
+  Confirm fills and resting triggers manually before resuming; test recovery
+  against delayed/partial responses on testnet before relying on it in production.
+- **High — manual or partial closes remain hard to attribute.** Known trigger
+  order IDs are preferred, otherwise only the newest order ID is considered.
+  A manual close without a known ID or truncated fill history may halt entries.
+  Add persistent order IDs and paginated exchange history before auto-recovery.
+- **Medium — funding and backtests remain estimates.** Paper applies the
+  current hourly funding rate across each bar; historical funding, queueing,
+  partial fills and liquidity are not modeled. Recheck the strategy with
+  historical funding and exchange-side testnet fills before sizing live.
+- **High — no testnet validation of these changes.** Tests use fake exchange
+  responses, and the cross-check uses public candles only. Exercise filled,
+  rejected and delayed order responses on testnet before live deployment.
 
 - Signing happens locally through the official `hyperliquid-python-sdk`; no key
   leaves the machine.
@@ -260,15 +257,17 @@ exchange position, and the exchange-side stop keeps working while it is down.
 - Exits are checked once per closed candle in paper/backtest. The live path relies
   on exchange trigger orders, which fire intrabar.
 - Stops are market triggers: fast moves can fill worse than the trigger.
-- A stop trigger the exchange refuses is treated as unprotected: the entry is
-  market-closed and the failure surfaced. A refused take-profit only warns and is
-  dropped; the stop stays.
+- A rejected stop trigger is treated as unprotected and the entry is closed
+  only after the exchange position and resting orders are checked. A rejected
+  take-profit warns and is dropped; a filled take-profit is reconciled and any
+  orphaned stop is cancelled before entries resume.
 - Stops and targets are rounded to the exchange's price tick (five significant
-  figures, and at most `6 - szDecimals` decimals). A tick coarser than the stop
-  distance leaves the stop close to the entry, so placement warns when a level
-  lands on the wrong side.
-- A close can split into several IOC fills. The bot attempts to sum recent
-  close fills up to the position size; matching is approximate (see risks above).
+  figures except for integer prices, and at most `6 - szDecimals` decimals).
+  A tick coarser than the stop distance leaves the stop close to the entry, so
+  placement warns when a level lands on the wrong side.
+- A close can split into several IOC fills. The bot sums complete close fills,
+  preferring the known trigger order ID. If history is incomplete, it halts
+  entries for inspection rather than treating the equity delta as exact PnL.
 - One process per state directory, enforced by a directory lock. The lock is
   advisory and per-host; it cannot see a second host trading the same account.
 - Hyperliquid minimum order value is $10; orders below `min_notional_usd` are

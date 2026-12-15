@@ -77,6 +77,21 @@ engine's own optimism, not the port.
   most affected.
 - The 1h cell has ~100 trades, so its PF is noisy in both engines.
 
+## Post-fix check (2026-12-15 UTC)
+
+The cross-check now passes the selected coin/interval and prorated hourly
+funding to **both** engines. Public SOL candles, 0.0125 bps/h funding:
+
+| Window | Bars | Trades (hlbot / bt) | PF (hlbot / bt) | Exact signal bars |
+|---|---:|---:|---:|---:|
+| 15m, 20 days | 1921 | 80 / 85 | 0.709 / 0.674 | 144 / 144 |
+| 5m, 12 days | 3457 | 83 / 111 | 0.561 / 0.562 | 266 / 266 |
+
+The 5m trade-count difference (83 vs 111) is material: this is not execution
+parity even when signal bars match. Do not treat either simulated return as a
+live edge; investigate order timing and fill assumptions before using the
+numbers for sizing.
+
 ## Reproduce
 
 ```sh

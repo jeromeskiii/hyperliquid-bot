@@ -294,7 +294,9 @@ def _run(cfg: Config, args, data_dir: Path, store: StateStore) -> int:
     def stop(signum, frame):
         del signum, frame
         log("stopping")
-        engine.shutdown()
+        # A signal may arrive inside an exchange request. Finish the step
+        # (including trigger placement) before shutdown can close the position.
+        engine.stopping = True
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)

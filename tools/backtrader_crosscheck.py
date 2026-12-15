@@ -330,7 +330,8 @@ def main() -> int:
     ap.add_argument("--out")
     args = ap.parse_args()
 
-    cfg = load(args.config)
+    cfg = replace(load(args.config), coin=args.coin, interval=args.interval,
+                  allow_short=args.allow_short)
     if args.trend_filter:
         cfg = replace(cfg, require_trend_filter=True)
 
@@ -397,6 +398,7 @@ def main() -> int:
         min_notional_usd=cfg.min_notional_usd, sz_decimals=sz_decimals,
         daily_loss_pct=cfg.daily_loss_limit_pct, max_losses=cfg.max_consecutive_losses,
         cooldown_minutes=cfg.cooldown_minutes, allow_short=args.allow_short,
+        funding_per_bar=args.funding_bps_hour / 10_000 * MINUTES[args.interval] / 60,
         fixed_size=args.fixed_size)
     strat = cerebro.run()[0]
     port = metrics(strat.closes, strat.equity_curve, cfg.equity_usd)

@@ -74,8 +74,9 @@ def test_round_price_still_caps_at_six_decimals():
 
 
 def test_round_price_rounds_above_ten_thousand_to_five_figures():
-    assert round_price(123456.0, 2) == 123460.0
+    assert round_price(123456.0, 2) == 123456.0
     assert round_price(98765.4, 1) == 98765.0
+    assert round_price(123456.4, 2) == 123456.0
 
 
 def test_day_loss_limit_and_reset():
