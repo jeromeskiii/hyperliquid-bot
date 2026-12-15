@@ -88,6 +88,53 @@ class InfoClient:
         except (KeyError, TypeError, ValueError):
             return None
 
+    def funding_history(self, coin: str, start_ms: int,
+                        end_ms: int | None = None) -> list[tuple[int, float]]:
+        """Return paginated historical funding rows as ``(timestamp, rate)``."""
+        cursor = int(start_ms)
+        end = int(end_ms) if end_ms is not None else None
+        rows: list[tuple[int, float]] = []
+        while True:
+            payload: dict[str, Any] = {"type": "fundingHistory", "coin": coin, "startTime": cursor}
+            if end is not None:
+                payload["endTime"] = end
+            raw = self._post(payload)
+            if isinstance(raw, dict):
+                raise ApiError(f"fundingHistory returned {raw}")
+            if not raw:
+                return rows
+            last_ts: int | None = None
+            for row in raw:
+                try:
+                    ts, rate = int(row["time"]), float(row["fundingRate"])
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ApiError(f"malformed funding row: {row!r}") from error
+                last_ts = ts
+                if ts < cursor:
+                    continue
+                if end is not None and ts > end:
+                    return rows
+                rows.append((ts, rate))
+            if last_ts is None or last_ts < cursor or len(raw) < 500:
+                return rows
+            cursor = last_ts + 1
+            if end is not None and cursor > end:
+                return rows
+
+    def user_non_funding_ledger_updates(
+        self, address: str, start_ms: int, end_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return non-funding ledger updates in the requested time window."""
+        payload: dict[str, Any] = {
+            "type": "userNonFundingLedgerUpdates", "user": address, "startTime": int(start_ms),
+        }
+        if end_ms is not None:
+            payload["endTime"] = int(end_ms)
+        raw = self._post(payload)
+        if isinstance(raw, dict):
+            raise ApiError(f"userNonFundingLedgerUpdates returned {raw}")
+        return list(raw)
+
     def candles(self, coin: str, interval: str, start_ms: int, end_ms: int) -> list[Candle]:
         raw = self._post({"type": "candleSnapshot",
                           "req": {"coin": coin, "interval": interval,

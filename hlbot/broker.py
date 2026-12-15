@@ -15,6 +15,52 @@ class BrokerError(RuntimeError):
     pass
 
 
+def _ledger_usdc_delta(delta: dict[str, Any], address: str) -> float:
+    """Return the signed account-value effect of a known USDC ledger event."""
+    kind = str(delta.get("type") or "")
+    try:
+        amount = abs(float(delta.get("usdcValue") or delta.get("amount") or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+    if kind in {"deposit", "receive"}:
+        return amount
+    if kind == "withdraw":
+        return -amount
+    address = address.lower()
+    user = str(delta.get("user") or "").lower()
+    destination = str(delta.get("destination") or "").lower()
+    if kind == "send":
+        return -amount if user == address else amount if destination == address else 0.0
+    if kind in {"spotTransfer", "internalTransfer", "accountClassTransfer"}:
+        return amount if destination == address else -amount if user == address else 0.0
+    return 0.0
+
+
+def _trigger_size(order: dict[str, Any]) -> float | None:
+    for key in ("sz", "origSz", "size"):
+        if key in order and order[key] is not None:
+            try:
+                return float(order[key])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _trigger_closes_long(order: dict[str, Any]) -> bool | None:
+    """Return whether an order sells, or None if it exposes no side."""
+    value = order.get("isBuy", order.get("b"))
+    if value is not None:
+        if isinstance(value, str):
+            value = value.lower() in {"true", "1"}
+        return not bool(value)
+    side = str(order.get("side") or "").lower()
+    if side in {"a", "ask", "sell", "short"}:
+        return True
+    if side in {"b", "bid", "buy", "long"}:
+        return False
+    return None
+
+
 def _apply_slippage(price: float, side: Side, bps: float, opening: bool) -> float:
     # Opening long or closing short pays up; opening short or closing long sells down.
     direction = side.sign if opening else -side.sign
@@ -199,6 +245,15 @@ class LiveBroker:
                 day_open = float(values[-1][1]) - float(pnls.get(values[-1][0], 0) or 0)
         if day_open is None or day_open <= 0:
             return None
+        try:
+            ledger = self.info.user_non_funding_ledger_updates(self.address, midnight, now_ms)
+            for row in ledger:
+                if int(row.get("time") or 0) > midnight and isinstance(row.get("delta"), dict):
+                    day_open += _ledger_usdc_delta(row["delta"], self.address)
+        except Exception:
+            pass  # Portfolio data remains the best available baseline.
+        if day_open <= 0:
+            return None
         losses, last_loss = 0, 0
         try:
             fills = self.info.user_fills(self.address) or []
@@ -230,6 +285,8 @@ class LiveBroker:
             return 0
         entry = pos.entry
         found = 0
+        self.stop_oid = self.tp_oid = None
+        tolerance = 10 ** -self.sz_decimals
         for order in orders:
             if order.get("coin") != self.cfg.coin or not order.get("isTrigger", True):
                 continue
@@ -241,6 +298,12 @@ class LiveBroker:
             except (KeyError, TypeError, ValueError):
                 continue
             if px <= 0:
+                continue
+            closes_long = _trigger_closes_long(order)
+            if closes_long is not None and (pos.side is Side.LONG) != closes_long:
+                continue
+            size = _trigger_size(order)
+            if size is not None and size + tolerance < pos.size:
                 continue
             # Long: stop sits below entry, TP above. Short: mirrored.
             below = px <= entry

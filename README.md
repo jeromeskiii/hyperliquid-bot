@@ -279,6 +279,14 @@ exchange position, and the exchange-side stop keeps working while it is down.
   retries once; if that limit fills or cannot be cancelled it fails closed.
 - The strategy is a trend follower. In chop it loses to fees; the backtest above
   is one sample, not an edge proof.
+- Historical paper funding uses the exchange history when it is available; missing
+  history falls back to the current rate, and missing historical rows contribute
+  zero for their bar. Funding, liquidity, partial fills and voids remain modeled
+  imperfectly in paper mode.
+- The live day baseline adjusts recognized post-midnight USDC flows. Portfolio
+  sampling and unrecognized ledger schemas can still make it inexact.
+- Restarted trigger recovery validates supplied size and closing side. If the
+  exchange omits both fields, recovery can only verify the trigger price.
 
 ## Tests
 
@@ -287,3 +295,16 @@ exchange position, and the exchange-side stop keeps working while it is down.
 ```
 
 Tests are hermetic: mocked HTTP and a fake exchange, no keys or network.
+
+### Medium-finding remediation validation
+
+```sh
+.venv/bin/python -m pytest tests/test_api.py tests/test_engine.py tests/test_live_broker.py
+.venv/bin/python -m pytest
+```
+
+The commands above were run on this remediation branch: the targeted command
+reported **78 passed** and the full suite reported **172 passed**. The targeted
+coverage verifies historical paper funding and its fallback (MED-1), day-baseline
+adjustment for deposits/withdrawals and ledger failure (MED-2), and recovered
+trigger size/side validation (MED-3).
