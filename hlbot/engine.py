@@ -133,22 +133,26 @@ class Engine:
         ex_side = Side.LONG if float(ex["szi"]) > 0 else Side.SHORT
         if local is None:
             self.state.position = Position(ex_side, ex_size, float(ex["entryPx"]), 0.0, None, 0)
+            self.broker.stop_oid = self.broker.tp_oid = None
             found = self.broker.recover_triggers(self.state.position)
-            if found:
+            if self.broker.stop_oid is not None and self.state.position.stop > 0:
                 self.log(f"recovered exchange triggers ({found}) for adopted position")
             else:
-                self.log("warn: adopted position has no exchange stop/take-profit resting")
+                self.state.halted_reason = "adopted position has no verified exchange protective stop; inspect"
+                self.log(f"HALT: {self.state.halted_reason}")
             self.log(f"adopted exchange position {ex_side.value} {ex_size} @ {ex['entryPx']}")
         elif local.side is not ex_side or abs(local.size - ex_size) > 10**-self.sz_decimals:
             self.state.halted_reason = (
                 f"position mismatch: local {local.side.value} {local.size} vs exchange {ex_side.value} {ex_size}")
             self.log(f"HALT: {self.state.halted_reason}")
         else:
+            self.broker.stop_oid = self.broker.tp_oid = None
             found = self.broker.recover_triggers(local)
-            if found:
+            if self.broker.stop_oid is not None and local.stop > 0:
                 self.log(f"recovered exchange triggers ({found}); exchange position matches state")
             else:
-                self.log("exchange position matches state; warn: no exchange triggers found")
+                self.state.halted_reason = "exchange position has no verified protective stop; inspect"
+                self.log(f"HALT: {self.state.halted_reason}")
         self.store.save(self.state)
 
     def _anchor_guards(self, now_ms: int) -> None:
@@ -357,7 +361,7 @@ class Engine:
                     self._after_close(fill.pnl, candle.ts)
                     self.write_status(self._blocked(now_ms, manual), mark)
                     return f"exit:{fill.reason}"
-            if is_new and self.state.position:
+            if is_new and self.state.position and not self.state.halted_reason:
                 # Live stops are exchange-side, so an opposite cross is the one
                 # exit this loop must perform itself.
                 signal = self.strategy.evaluate(candles)
@@ -499,8 +503,8 @@ class Engine:
     def shutdown(self) -> None:
         self.stopping = True
         if self.cfg.close_on_exit and self.state.position:
-            if self.state.halted_reason and "uncertain" in self.state.halted_reason:
-                self.log("shutdown close skipped: exchange order state uncertain; inspect position and triggers")
+            if self.state.halted_reason:
+                self.log(f"shutdown close skipped: halted ({self.state.halted_reason})")
                 return
             now_ms = int(time.time() * 1000)
             try:

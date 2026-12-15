@@ -952,3 +952,157 @@ def test_close_fill_requires_known_order_and_matching_side(tmp_path, monkeypatch
         {"coin": "BTC", "time": now, "dir": direction, "oid": oid,
          "sz": "1", "px": "99", "fee": "0.01", "closedPnl": "-1"}]
     assert engine._closed_fill_totals(Position(Side.LONG, 1, 100, 99), 100) is None
+
+
+def _live_engine_with_exchange_position(tmp_path, monkeypatch, triggers,
+                                        strategy_side: Side = Side.SHORT):
+    from hlbot.broker import LiveBroker
+
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+    orders: list = []
+    exchange_state = {"open": True, "fills": []}
+
+    class Ex:
+        def __init__(self, *a, **k): pass
+        def update_leverage(self, *a, **k): pass
+        def market_open(self, coin, is_buy, size, price, slippage):
+            orders.append(("open", coin, is_buy, size, price))
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": str(size), "avgPx": str(price)}}]}}}
+        def order(self, coin, is_buy, size, price, order_type, reduce_only=False):
+            orders.append(("trigger", order_type["trigger"]["tpsl"]))
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"resting": {"oid": 99}}]}}}
+        def cancel(self, coin, oid):
+            orders.append(("cancel", coin, oid))
+            return {"status": "ok", "response": {"data": {"statuses": ["success"]}}}
+        def market_close(self, coin, sz=None):
+            orders.append(("close", coin, sz))
+            return {"status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": str(sz), "avgPx": "100"}}]}}}
+
+    class Info(FakeInfo):
+        def user_abstraction(self, address): return "default"
+        def user_state(self, address):
+            positions = ([{"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}}]
+                         if exchange_state["open"] else [])
+            return {"assetPositions": positions, "marginSummary": {"accountValue": "1000"}}
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "1000.0"],
+                                                     [now, "1000.0"]],
+                             "pnlHistory": [[midnight - 3_600_000, "0.0"]]}]]
+        def user_fills(self, address): return list(exchange_state["fills"])
+        def frontend_open_orders(self, address):
+            if callable(triggers):
+                return triggers()
+            return list(triggers)
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    c = cfg(close_on_exit=True)
+    info = Info(now - INTERVAL_MS["15m"])
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    store = StateStore(tmp_path / "state.json")
+    engine = Engine(c, info, broker, store, FakeStrategy(side=strategy_side),
+                    Guard(c), tmp_path, lambda message: None)
+    return engine, broker, now, orders, exchange_state
+
+
+@pytest.mark.parametrize("case,triggers", [
+    ("no-triggers", []),
+    ("tp-only", [{"coin": "BTC", "oid": 52, "isTrigger": True, "reduceOnly": True, "triggerPx": "105.0"}]),
+    ("lookup-error", lambda: (_ for _ in ()).throw(RuntimeError("open orders unavailable"))),
+])
+def test_adopted_position_without_protective_stop_halts_and_blocks_trading(
+        tmp_path, monkeypatch, case, triggers):
+    engine, broker, now, orders, exchange_state = _live_engine_with_exchange_position(
+        tmp_path, monkeypatch, triggers, strategy_side=Side.SHORT)
+
+    engine.reconcile_start(now)
+    assert engine.state.position is not None
+    assert engine.state.position.stop == 0.0
+    assert broker.stop_oid is None
+    assert engine.state.halted_reason is not None
+    assert "protective stop" in engine.state.halted_reason
+    # Halt persists across reload.
+    assert engine.store.load(1000.0).halted_reason == engine.state.halted_reason
+
+    # Opposite strategy signal must not execute a discretionary close while halted.
+    assert engine.step(now) == "hold"
+    assert engine.state.position is not None
+    assert orders == []
+    status = json.loads((tmp_path / "status.json").read_text())
+    assert status["halted"] == engine.state.halted_reason
+    assert status["blocked"] == engine.state.halted_reason
+
+    # Shutdown with close_on_exit=True must not market-close a halted inspection position.
+    engine.shutdown()
+    assert engine.state.position is not None
+    assert orders == []
+
+    # Even after the exchange position closes externally, no new entry is permitted.
+    exchange_state["open"] = False
+    exchange_state["fills"] = [
+        {"coin": "BTC", "time": now + 1_000, "dir": "Close Long",
+         "oid": 52 if case == "tp-only" else 88,
+         "sz": "1", "px": "100", "fee": "0.01", "closedPnl": "0.0"}]
+    assert engine.step(now + 2_000) == "exchange-close"
+    assert engine.state.position is None
+    assert engine.state.pending_close is None
+    assert engine.state.halted_reason is not None
+    assert "protective stop" in engine.state.halted_reason
+
+    engine.info.last_ts += INTERVAL_MS["15m"]
+    engine.strategy = FakeStrategy(side=Side.LONG)
+    assert engine.step(now + INTERVAL_MS["15m"]) == "flat"
+    assert engine.state.position is None
+    assert orders == []
+
+
+def test_matched_position_without_protective_stop_halts_and_blocks_trading(tmp_path, monkeypatch):
+    from hlbot.models import Position
+
+    # Stale local stop exists in state.json, but exchange only has a TP (no stop).
+    tp_only = [{"coin": "BTC", "oid": 52, "isTrigger": True, "reduceOnly": True, "triggerPx": "105.0"}]
+    engine, broker, now, orders, _ = _live_engine_with_exchange_position(
+        tmp_path, monkeypatch, tp_only, strategy_side=Side.SHORT)
+    engine.state.position = Position(Side.LONG, 1.0, 100.0, 99.0, 105.0, now - 60_000)
+
+    engine.reconcile_start(now)
+    assert broker.stop_oid is None
+    assert engine.state.halted_reason is not None
+    assert "protective stop" in engine.state.halted_reason
+    assert engine.store.load(1000.0).halted_reason == engine.state.halted_reason
+
+    assert engine.step(now) == "hold"
+    assert engine.state.position is not None
+    assert orders == []
+
+
+def test_adopted_position_with_verified_stop_continues_trading(tmp_path, monkeypatch):
+    # Negative control: an adopted position with a confirmed resting stop
+    # trigger must not halt and continues managing exits and subsequent entries.
+    triggers = [{"coin": "BTC", "oid": 41, "isTrigger": True, "reduceOnly": True, "triggerPx": "99.0"}]
+    engine, broker, now, orders, exchange_state = _live_engine_with_exchange_position(
+        tmp_path, monkeypatch, triggers, strategy_side=Side.SHORT)
+
+    engine.reconcile_start(now)
+    assert engine.state.halted_reason is None
+    assert engine.state.position is not None
+    assert engine.state.position.stop == 99.0
+    assert broker.stop_oid == 41
+    assert engine.store.load(1000.0).halted_reason is None
+
+    # Opposite cross closes normally and cancels the recovered stop.
+    assert engine.step(now) == "exit:signal"
+    assert engine.state.position is None
+    assert ("cancel", "BTC", 41) in orders
+    assert ("close", "BTC", 1.0) in orders
+
+    # Once flat, subsequent valid entries are allowed.
+    exchange_state["open"] = False
+    engine.info.last_ts += INTERVAL_MS["15m"]
+    engine.strategy = FakeStrategy(side=Side.LONG)
+    assert engine.step(now + INTERVAL_MS["15m"]) == "open:long"
+    assert engine.state.position is not None
+    assert any(o[0] == "open" for o in orders)

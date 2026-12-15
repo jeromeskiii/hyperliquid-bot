@@ -177,8 +177,11 @@ loop keeps its own copy of the halt in memory and will rewrite the state file.
 `status.json` is written every loop. A live restart reads the exchange position
 and adopts it when it matches state; a mismatch halts instead of guessing. The
 exchange-side stop survives a bot crash, and a restart re-learns the resting
-stop/take-profit oids before trading resumes (a warning is logged if the position
-has none). `close_on_exit = true` market-closes an
+stop/take-profit oids before trading resumes. If no verified resting protective
+stop is found for an adopted or matched exchange position, the bot persists an
+inspection halt (`halted_reason`) and stops new entries, discretionary
+opposite-signal closes, and `close_on_exit` shutdown closes until inspected and
+cleared with `hlbot resume`. `close_on_exit = true` market-closes an unhalted
 open position on SIGINT/SIGTERM (the default leaves it with its stop).
 
 Only one process may run per state directory: `run` takes an exclusive lock on
@@ -254,6 +257,13 @@ exchange position, and the exchange-side stop keeps working while it is down.
   PnL. Changing `LiveBroker.guard_baseline` was out of scope for this engine
   fix; follow up by reconciling `user_non_funding_ledger_updates` or exact
   midnight snapshots if strict transfer-adjusted day baselines are needed.
+- **Medium — recovered stop size and direction are not cross-checked.**
+  `LiveBroker.recover_triggers` classifies resting reduce-only trigger orders
+  by price side relative to entry without verifying that trigger order size
+  covers the full exchange position (or that `side` matches). Changing
+  `recover_triggers` was out of scope for the engine halt fix; follow up by
+  validating trigger order size and closing side against the exchange position
+  and halting on partial-size protection.
 - **High — no testnet validation of these changes.** Tests use fake exchange
   responses, and the cross-check uses public candles only. Exercise filled,
   rejected and delayed order responses on testnet before live deployment.
