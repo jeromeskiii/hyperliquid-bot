@@ -122,3 +122,26 @@ def test_funding_parse():
         return httpx.Response(200, json=[{"universe": [{"name": "BTC"}]}, [{"funding": "0.0001"}]])
 
     assert client(handler).funding("BTC") == pytest.approx(0.0001)
+
+
+def test_funding_history_pages_and_stops_at_end():
+    page1 = [{"coin": "BTC", "fundingRate": str(i * 1e-6), "time": 1000 + i}
+             for i in range(500)]
+    page2 = [
+        {"coin": "BTC", "fundingRate": "0.0003", "time": 2000},
+        {"coin": "BTC", "fundingRate": "0.0004", "time": 4000},
+    ]
+    pages = {1000: page1, 1500: page2}
+    calls = []
+
+    def handler(request):
+        body = payload(request)
+        assert body["type"] == "fundingHistory"
+        calls.append(body["startTime"])
+        return httpx.Response(200, json=pages.get(body["startTime"], []))
+
+    out = client(handler).funding_history("BTC", 1000, 3500)
+    assert out[0] == (1000, 0.0)
+    assert out[499] == (1499, 499 * 1e-6)
+    assert out[-1] == (2000, 0.0003)
+    assert calls == [1000, 1500]

@@ -309,16 +309,12 @@ class Engine:
             self.state.last_candle_ts = latest.ts
 
         if self.state.position:
-            # info.funding() is an hourly rate; each bar pays its share of the
-            # hour, however wide the bar is (a 5m bar pays one twelfth).
-            funding_rate = None
+            funding_by_ts: dict[int, float] = {}
             if isinstance(self.broker, PaperBroker) and unseen:
-                hourly = self.info.funding(self.cfg.coin)
-                if hourly is not None:
-                    funding_rate = hourly * interval_ms / 3_600_000
+                funding_by_ts = self._paper_funding_rates(unseen, interval_ms)
             for candle in (unseen or [latest]):
                 fresh = candle.ts > previous_last
-                funding = funding_rate if fresh else None
+                funding = funding_by_ts.get(candle.ts) if fresh else None
                 fill = self.broker.check_candle(candle, funding)
                 if fill:
                     # The paper book has already applied and cleared the position.
@@ -376,6 +372,36 @@ class Engine:
             return "flat"
         self.write_status(blocked, mark)
         return "hold"
+
+    def _paper_funding_rates(self, candles: list[Candle], interval_ms: int) -> dict[int, float]:
+        """Map historical hourly funding to each replayed paper candle.
+
+        If the history endpoint is unavailable, retain the previous spot-rate
+        fallback rather than preventing paper replay.
+        """
+        hour_ms = 3_600_000
+        try:
+            rows = self.info.funding_history(
+                self.cfg.coin, candles[0].ts - hour_ms, candles[-1].ts + interval_ms)
+            hourly = {ts - ts % hour_ms: rate for ts, rate in rows}
+            if hourly:
+                rates: dict[int, float] = {}
+                for candle in candles:
+                    cursor, end, rate = candle.ts, candle.ts + interval_ms, 0.0
+                    while cursor < end:
+                        hour = cursor - cursor % hour_ms
+                        overlap = min(end, hour + hour_ms) - cursor
+                        rate += hourly.get(hour, 0.0) * overlap / hour_ms
+                        cursor += overlap
+                    rates[candle.ts] = rate
+                return rates
+        except Exception:
+            pass
+        spot = self.info.funding(self.cfg.coin)
+        if spot is None:
+            return {}
+        rate = spot * interval_ms / hour_ms
+        return {candle.ts: rate for candle in candles}
 
     def _fresh(self, candle: Candle, now_ms: int) -> bool:
         return now_ms - candle.ts <= 2 * INTERVAL_MS[self.cfg.interval]

@@ -503,6 +503,62 @@ def test_funding_is_prorated_to_the_bar_length(tmp_path):
     assert before - engine.state.equity == pytest.approx(notional * 0.0001)
 
 
+def test_paper_replay_uses_historical_funding_rates(tmp_path):
+    """MED-1: each unseen candle must use its own historical hourly rate."""
+    now = 1_800_000_000_000
+    step = INTERVAL_MS["15m"]
+    engine, broker, info = build(tmp_path, now, slippage_bps=0.0, taker_fee_bps=0.0)
+    assert engine.step(now) == "open:long"
+    pos = engine.state.position
+    assert pos is not None
+    pos.stop, pos.take_profit = 1.0, None
+    before, notional = engine.state.equity, pos.notional
+    hour = now - now % 3_600_000
+    older, newer = hour - 3_600_000 + step, hour + step
+    engine.state.last_candle_ts = older - step
+    warmup = [Candle(older - step * i, 100, 100.1, 99.9, 100) for i in range(61, 0, -1)]
+    info.candles = lambda *args: warmup + [
+        Candle(older, 100, 100.1, 99.9, 100),
+        Candle(newer, 100, 100.1, 99.9, 100),
+    ]
+    info.funding = lambda coin: 0.0
+    info.funding_history = lambda coin, start, end: [(hour - 3_600_000, 0.01), (hour, 0.02)]
+
+    engine.step(newer + step)
+
+    assert engine.state.equity == pytest.approx(before - notional * (0.01 / 4 + 0.02 / 4))
+
+
+def test_paper_replay_falls_back_to_spot_funding_on_history_error(tmp_path):
+    """MED-1: an unavailable history endpoint retains safe paper operation."""
+    now = 1_800_000_000_000
+    step = INTERVAL_MS["15m"]
+    engine, broker, info = build(tmp_path, now, slippage_bps=0.0, taker_fee_bps=0.0)
+    assert engine.step(now) == "open:long"
+    pos = engine.state.position
+    assert pos is not None
+    pos.stop, pos.take_profit = 1.0, None
+    before, notional = engine.state.equity, pos.notional
+    last = info.last_ts + step
+    engine.state.last_candle_ts = info.last_ts
+    info.candles = lambda *args: [
+        Candle(info.last_ts, 100, 100.1, 99.9, 100),
+        Candle(last, 100, 100.1, 99.9, 100),
+    ]
+    calls = []
+
+    def unavailable(*args):
+        calls.append(args)
+        raise RuntimeError("funding history unavailable")
+
+    info.funding_history = unavailable
+    info.funding = lambda coin: 0.04
+    engine.step(last + step)
+
+    assert calls
+    assert engine.state.equity == pytest.approx(before - notional * 0.01)
+
+
 def test_open_survives_a_shutdown_during_the_fill(tmp_path):
     now = 1_800_000_000_000
     engine, broker, _ = build(tmp_path, now, close_on_exit=True)

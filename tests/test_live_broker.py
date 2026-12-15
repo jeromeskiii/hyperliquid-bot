@@ -354,6 +354,41 @@ def test_recover_triggers_survives_info_failure(patched):
     assert broker.recover_triggers(Position(Side.LONG, 1.0, 100.0, 0.0, None, 0)) == 0
 
 
+def test_recover_triggers_rejects_undersized_stop(patched):
+    """MED-3: a partial reduce-only stop is not full protection."""
+    triggers = [
+        {"coin": "BTC", "oid": 11, "isTrigger": True, "reduceOnly": True,
+         "triggerPx": "99", "sz": "0.5", "isBuy": False},
+        {"coin": "BTC", "oid": 12, "isTrigger": True, "reduceOnly": True,
+         "triggerPx": "102", "sz": "1", "isBuy": False},
+    ]
+    broker = LiveBroker(cfg(), FakeInfo(triggers=triggers), object(), "0xabc", 3)
+    pos = Position(Side.LONG, 1.0, 100.0, 0.0, None, 0)
+    assert broker.recover_triggers(pos) == 1
+    assert broker.stop_oid is None
+    assert broker.tp_oid == 12
+    assert pos.stop == 0.0
+
+
+def test_recover_triggers_rejects_wrong_closing_side(patched):
+    triggers = [{"coin": "BTC", "oid": 11, "isTrigger": True, "reduceOnly": True,
+                 "triggerPx": "99", "sz": "1", "isBuy": True}]
+    broker = LiveBroker(cfg(), FakeInfo(triggers=triggers), object(), "0xabc", 3)
+    pos = Position(Side.LONG, 1.0, 100.0, 0.0, None, 0)
+    assert broker.recover_triggers(pos) == 0
+    assert broker.stop_oid is None
+
+
+def test_recover_triggers_accepts_full_size_correct_side(patched):
+    triggers = [{"coin": "BTC", "oid": 11, "isTrigger": True, "reduceOnly": True,
+                 "triggerPx": "99", "sz": "1", "isBuy": False}]
+    broker = LiveBroker(cfg(), FakeInfo(triggers=triggers), object(), "0xabc", 3)
+    pos = Position(Side.LONG, 1.0, 100.0, 0.0, None, 0)
+    assert broker.recover_triggers(pos) == 1
+    assert broker.stop_oid == 11
+    assert pos.stop == 99.0
+
+
 def test_adopted_position_triggers_are_cancelled_on_later_close(patched):
     positions = [{"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}}]
     triggers = [
@@ -450,6 +485,69 @@ def test_guard_baseline_uses_the_last_sample_of_yesterday(patched):
 def test_guard_baseline_survives_a_missing_portfolio(patched):
     broker = LiveBroker(cfg(), FakeInfo(), object(), "0xabc", 3)
     assert broker.guard_baseline(1_800_000_000_000) is None
+
+
+def test_guard_baseline_adjusts_for_post_midnight_deposit(patched):
+    """MED-2: capital added after midnight cannot erase a trading drawdown."""
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+
+    class Info(FakeInfo):
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "10000"]]}]]
+
+        def user_non_funding_ledger_updates(self, address, start, end):
+            return [{"time": midnight + 60_000,
+                     "delta": {"type": "deposit", "usdcValue": "500"}}]
+
+        def user_fills(self, address):
+            return []
+
+    baseline = LiveBroker(cfg(), Info(), object(), "0xabc", 3).guard_baseline(now)
+    assert baseline is not None
+    assert baseline["day_open"] == pytest.approx(10_500.0)
+
+
+def test_guard_baseline_adjusts_for_post_midnight_withdrawal(patched):
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+
+    class Info(FakeInfo):
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "10000"]]}]]
+
+        def user_non_funding_ledger_updates(self, address, start, end):
+            return [{"time": midnight + 60_000,
+                     "delta": {"type": "withdraw", "usdcValue": "200"}}]
+
+        def user_fills(self, address):
+            return []
+
+    baseline = LiveBroker(cfg(), Info(), object(), "0xabc", 3).guard_baseline(now)
+    assert baseline is not None
+    assert baseline["day_open"] == pytest.approx(9_800.0)
+
+
+def test_guard_baseline_keeps_portfolio_value_if_ledger_fails(patched):
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+    calls = []
+
+    class Info(FakeInfo):
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "24"]]}]]
+
+        def user_non_funding_ledger_updates(self, address, start, end):
+            calls.append((address, start, end))
+            raise RuntimeError("ledger unavailable")
+
+        def user_fills(self, address):
+            return []
+
+    baseline = LiveBroker(cfg(), Info(), object(), "0xabc", 3).guard_baseline(now)
+    assert calls
+    assert baseline is not None
+    assert baseline["day_open"] == pytest.approx(24.0)
 
 
 def test_place_triggers_warns_when_the_stop_is_on_the_wrong_side(patched, capsys):
