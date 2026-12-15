@@ -130,3 +130,52 @@ def test_transfer_calls_sdk(tmp_path, monkeypatch):
     assert calls["call"] == (5.0, True)
     assert calls["address"]
     assert main(["transfer", "--amount", "0"]) == 1
+
+
+def test_run_once_exit_code_reflects_api_failure_and_success(tmp_path, monkeypatch):
+    import json
+    import time
+
+    from hlbot.api import ApiError, Asset
+    from hlbot.models import Candle
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["init"]) == 0
+    data = tmp_path / "data"
+    mode = {"behavior": "api-error"}
+    now_ms = int(time.time() * 1000)
+
+    class Info:
+        def __init__(self, base_url): pass
+        def close(self): pass
+        def meta(self): return {"BTC": Asset("BTC", 5, 50)}
+        def mid(self, coin): return 100.0
+        def spread_bps(self, coin): return 1.0
+        def funding(self, coin): return 0.0
+        def candles(self, coin, interval, start, end):
+            if mode["behavior"] == "api-error":
+                raise ApiError("synthetic outage")
+            if mode["behavior"] == "no-candles":
+                return []
+            step = 900_000
+            last = now_ms - step
+            return [Candle(last - step * i, 100.0, 100.4, 99.6, 100.0) for i in range(60, -1, -1)]
+
+    monkeypatch.setattr("hlbot.cli.InfoClient", Info)
+
+    # API outage: exits nonzero and preserves diagnostic error in status.json.
+    assert main(["run", "--once", "--data-dir", str(data)]) == 1
+    status = json.loads((data / "status.json").read_text())
+    assert status["error"] == "synthetic outage"
+
+    # Empty candle response: exits nonzero and preserves diagnostic error.
+    mode["behavior"] = "no-candles"
+    assert main(["run", "--once", "--data-dir", str(data)]) == 1
+    status = json.loads((data / "status.json").read_text())
+    assert status["error"] == "no candles"
+
+    # Negative control: normal one-shot decision exits 0 with no error.
+    mode["behavior"] = "ok"
+    assert main(["run", "--once", "--data-dir", str(data)]) == 0
+    status = json.loads((data / "status.json").read_text())
+    assert status["error"] is None

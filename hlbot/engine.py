@@ -497,7 +497,8 @@ class Engine:
             return False
         return True
 
-    def run(self, once: bool = False) -> None:
+    def run(self, once: bool = False) -> bool:
+        ok = True
         try:
             self.reconcile_start()
             while not self.stopping:
@@ -506,19 +507,22 @@ class Engine:
                     self.store.save(self.state)
                     if outcome not in {"hold", "flat"}:
                         self.log(outcome)
+                    ok = outcome not in {"equity-error", "no-candles"}
                 except (ApiError, BrokerError) as error:
+                    ok = False
                     self.log(f"error: {error}")
                     now = int(time.time() * 1000)
                     self.write_status(self._blocked(now, self.kill_file.exists()),
                                       None, str(error))
                     self.store.save(self.state)
                 if once:
-                    return
+                    return ok
                 if not self.stopping:
                     time.sleep(self.cfg.poll_seconds)
         finally:
             if self.stopping:
                 self.shutdown()
+        return ok
 
     def shutdown(self) -> None:
         self.stopping = True

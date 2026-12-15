@@ -308,13 +308,13 @@ def _run(cfg: Config, args, data_dir: Path, store: StateStore) -> int:
         # the real balance from the exchange (first start) — label it as such.
         log(f"pre-reconcile state: equity={state.equity:.2f} position={state.position}")
     try:
-        engine.run(once=args.once)
+        ok = engine.run(once=args.once)
     finally:
         store.save(engine.state)
         info.close()
         store.unlock()
     log("done")
-    return 0
+    return 0 if ok else 1
 
 
 def cmd_status(args) -> int:

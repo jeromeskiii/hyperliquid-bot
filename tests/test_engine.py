@@ -1251,3 +1251,21 @@ def test_paper_day_guard_marks_unrealized_loss_and_recovers(tmp_path):
     assert engine.step(next_day + INTERVAL_MS["15m"]) == "flat"
     assert engine.state.position is None
     assert json.loads((tmp_path / "status.json").read_text())["blocked"] == "daily-loss-limit"
+
+
+def test_engine_run_once_returns_false_on_error_and_true_on_success(tmp_path):
+    from hlbot.api import ApiError
+
+    now = 1_800_000_000_000
+    engine, _, info = build(tmp_path, now)
+    original_candles = info.candles
+    info.candles = lambda *a: (_ for _ in ()).throw(ApiError("synthetic outage"))
+
+    assert engine.run(once=True) is False
+    assert json.loads((tmp_path / "status.json").read_text())["error"] == "synthetic outage"
+
+    info.candles = original_candles
+    original_step = engine.step
+    engine.step = lambda: original_step(now)
+    assert engine.run(once=True) is True
+    assert json.loads((tmp_path / "status.json").read_text())["error"] is None

@@ -86,7 +86,7 @@ collateral. The bot warns when perp equity is zero but spot USDC exists:
 
 ```sh
 .venv/bin/hlbot doctor
-.venv/bin/hlbot run --once          # one decision, then exit
+.venv/bin/hlbot run --once          # one decision, then exit (nonzero on API/broker error; error saved in status.json)
 .venv/bin/hlbot run                 # continuous, Ctrl-C to stop
 .venv/bin/hlbot status              # last status JSON
 ```
