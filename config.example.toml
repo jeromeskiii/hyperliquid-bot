@@ -5,6 +5,7 @@ coin = "BTC"
 account_address = ""         # watch/trade this account (empty = the signing key's address)
 
 # Strategy
+strategy = "ema"             # ema | llm (llm asks a model per closed candle; guards still apply)
 interval = "15m"
 ema_fast = 12
 ema_slow = 48
@@ -34,3 +35,12 @@ poll_seconds = 15
 use_isolated_margin = true
 confirm_mainnet = true       # live mainnet also needs --i-understand-live-risk
 close_on_exit = false        # market-close an open position on SIGINT/SIGTERM
+alert_webhook = ""           # POST {"text": ...} on guard trips; HL_ALERT_WEBHOOK wins
+
+# LLM strategy (only used when strategy = "llm"); the API key comes from the
+# environment, never from this file. One request per closed candle.
+llm_base_url = "https://api.venice.ai/api/v1"   # any OpenAI-compatible endpoint
+llm_model = "venice-uncensored"
+llm_api_key_env = "VENICE_API_KEY"
+llm_temperature = 0.2
+llm_min_confidence = 0.6     # below this, the model's proposal is ignored

@@ -26,6 +26,21 @@ Paper mode simulates fills with slippage and taker fees and applies current
 funding per closed candle. Backtests use the same code path over historical data
 with signal-on-close and next-open execution (no lookahead).
 
+## LLM mode (abliterated)
+
+Set `strategy = "llm"` and export an API key (`VENICE_API_KEY` by default) to
+have an open-weight model propose each entry instead of the EMA cross. The
+model sees recent candles, EMAs, ATR and your account state, and must answer
+with strict JSON `{side, confidence, thesis}`. It only proposes: sizing, stops,
+take-profits, day-loss, loss-streak and KILL guards all still apply, and a
+timeout, malformed reply or confidence below `llm_min_confidence` is a no-trade.
+Requests are cached per closed candle, so cost is bounded by bar count.
+
+Default endpoint is Venice (`venice-uncensored`); any OpenAI-compatible
+`/chat/completions` endpoint works via `llm_base_url`/`llm_model`. Paper-test
+the LLM mode before live: model signals are slower and less deterministic than
+the cross, and `hlbot backtest` still runs the EMA strategy only.
+
 ## Layout
 
 ```
@@ -33,6 +48,7 @@ hlbot/config.py      validated TOML config, key loading
 hlbot/api.py         read-only info client (retries, rate limit)
 hlbot/indicators.py  EMA / Wilder ATR
 hlbot/strategy.py    cross signal + trend filter
+hlbot/llm.py         LLM signal proposer (strategy = "llm")
 hlbot/risk.py        stop-based sizing, rounding, day/cooldown guards
 hlbot/broker.py      PaperBroker and signed LiveBroker
 hlbot/engine.py      loop, exits-first, reconciliation, status file

@@ -18,6 +18,7 @@ INTERVALS = {
 }
 NETWORKS = {"mainnet", "testnet"}
 MODES = {"paper", "live"}
+STRATEGIES = {"ema", "llm"}
 
 
 class ConfigError(ValueError):
@@ -56,6 +57,14 @@ class Config:
     confirm_mainnet: bool = True
     close_on_exit: bool = False
     alert_webhook: str = ""
+    # LLM strategy (strategy = "llm"): the model proposes a side per closed
+    # candle; sizing, stops and guards stay with the risk module.
+    strategy: str = "ema"
+    llm_base_url: str = "https://api.venice.ai/api/v1"
+    llm_model: str = "venice-uncensored"
+    llm_api_key_env: str = "VENICE_API_KEY"
+    llm_temperature: float = 0.2
+    llm_min_confidence: float = 0.6
 
     @property
     def base_url(self) -> str:
@@ -102,6 +111,14 @@ def validate(cfg: Config) -> Config:
     _check(cfg.poll_seconds >= 3, "poll_seconds must be >= 3")
     _check(not cfg.alert_webhook or bool(re.fullmatch(r"https?://\S+", cfg.alert_webhook)),
            "alert_webhook must be an http(s) URL or empty")
+    _check(cfg.strategy in STRATEGIES, f"strategy must be one of {sorted(STRATEGIES)}")
+    _check(0.0 <= cfg.llm_temperature <= 2.0, "llm_temperature must be in [0, 2]")
+    _check(0.0 < cfg.llm_min_confidence <= 1.0, "llm_min_confidence must be in (0, 1]")
+    if cfg.strategy == "llm":
+        _check(bool(re.fullmatch(r"https?://\S+", cfg.llm_base_url)),
+               "llm_base_url must be an http(s) URL")
+        _check(bool(cfg.llm_model.strip()), "llm_model is required when strategy = 'llm'")
+        _check(bool(cfg.llm_api_key_env.strip()), "llm_api_key_env is required when strategy = 'llm'")
     return cfg
 
 

@@ -19,6 +19,7 @@ from .backtest import MINUTES, Backtester, result_dict
 from .broker import LiveBroker, PaperBroker
 from .config import Config, ConfigError, load, load_private_key, validate
 from .engine import Engine
+from .llm import LlmClient, LlmStrategy
 from .risk import Guard
 from .state import StateStore
 from .strategy import EmaAtrStrategy
@@ -78,6 +79,19 @@ def _sz_decimals(info: InfoClient, cfg: Config) -> int:
     return asset.sz_decimals
 
 
+def _strategy(cfg: Config):
+    """Build the configured strategy; the LLM one needs its API key."""
+    if cfg.strategy == "llm":
+        api_key = os.environ.get(cfg.llm_api_key_env, "").strip()
+        if not api_key:
+            raise ConfigError(
+                f"strategy = 'llm' needs {cfg.llm_api_key_env} set in the environment")
+        client = LlmClient(cfg.llm_base_url, cfg.llm_model, api_key,
+                           temperature=cfg.llm_temperature)
+        return LlmStrategy(cfg, client)
+    return EmaAtrStrategy(cfg)
+
+
 def cmd_init(args) -> int:
     target = Path(args.config)
     if target.exists() and not args.force:
@@ -108,7 +122,15 @@ def cmd_doctor(args) -> int:
     except ApiError as error:
         print(f"FAIL: {error}")
         return 1
-    print(f"ok: config {args.config} valid; mode={cfg.mode} interval={cfg.interval}")
+    print(f"ok: config {args.config} valid; mode={cfg.mode} interval={cfg.interval} "
+          f"strategy={cfg.strategy}")
+    if cfg.strategy == "llm":
+        api_key = os.environ.get(cfg.llm_api_key_env, "").strip()
+        if api_key:
+            print(f"ok: {cfg.llm_api_key_env} set; model {cfg.llm_model} at {cfg.llm_base_url}")
+        else:
+            print(f"FAIL: strategy = 'llm' but {cfg.llm_api_key_env} is not set")
+            return 1
     address = _account(cfg, args.address or "")
     if cfg.mode == "live" or args.live:
         try:
@@ -288,7 +310,7 @@ def _run(cfg: Config, args, data_dir: Path, store: StateStore) -> int:
         broker = PaperBroker(cfg, sz_decimals, state)
     else:
         broker.attach(state)
-    engine = Engine(cfg, info, broker, store, EmaAtrStrategy(cfg), Guard(cfg), data_dir, log,
+    engine = Engine(cfg, info, broker, store, _strategy(cfg), Guard(cfg), data_dir, log,
                     notifier(webhook_url(cfg)))
 
     def stop(signum, frame):

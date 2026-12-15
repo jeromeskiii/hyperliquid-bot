@@ -107,6 +107,15 @@ class Engine:
         except ApiError:
             return self.state.position.entry if self.state.position else self.state.equity
 
+    def _sync_strategy(self) -> None:
+        """Give position-aware strategies (the LLM one) the current side."""
+        side = self.state.position.side if self.state.position else None
+        if getattr(self.strategy, "position_side", "unset") != side:
+            self.strategy.position_side = side
+            cache = getattr(self.strategy, "_cache", None)  # not every strategy caches
+            if cache is not None:
+                cache.clear()  # stale entries for the old side
+
     # -- live reconciliation --------------------------------------------
     def reconcile_start(self, now_ms: int | None = None) -> None:
         if not isinstance(self.broker, LiveBroker):
@@ -261,6 +270,7 @@ class Engine:
     def step(self, now_ms: int | None = None) -> str:
         now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
         self.guard.roll_day(self.state, now_ms)
+        self._sync_strategy()
         manual = self.kill_file.exists()
         blocked = self.guard.blocked(self.state, now_ms, manual)
         mark = self._mark()
