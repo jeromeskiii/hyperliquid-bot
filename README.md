@@ -282,8 +282,11 @@ exchange position, and the exchange-side stop keeps working while it is down.
 - Stops are market triggers: fast moves can fill worse than the trigger.
 - A rejected stop trigger is treated as unprotected and the entry is closed
   only after the exchange position and resting orders are checked. A rejected
-  take-profit warns and is dropped; a filled take-profit is reconciled and any
-  orphaned stop is cancelled before entries resume.
+  take-profit warns and is dropped. When a position closes on the exchange (stop
+  or take-profit fill), remaining reduce-only trigger orders for the coin are
+  queried and cancelled with exchange confirmation before protection state is
+  cleared or new entries resume; if open-order lookup or cancellation is
+  ambiguous, the bot halts for inspection and keeps protection state intact.
 - Stops and targets are rounded to the exchange's price tick (five significant
   figures except for integer prices, and at most `6 - szDecimals` decimals).
   A tick coarser than the stop distance leaves the stop close to the entry, so

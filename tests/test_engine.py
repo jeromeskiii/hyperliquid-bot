@@ -32,6 +32,9 @@ class FakeInfo:
     def funding(self, coin):
         return 0.0
 
+    def frontend_open_orders(self, address):
+        return []
+
 
 class FakeStrategy:
     def __init__(self, side=Side.LONG):
@@ -1042,6 +1045,7 @@ def test_adopted_position_without_protective_stop_halts_and_blocks_trading(
 
     # Even after the exchange position closes externally, no new entry is permitted.
     exchange_state["open"] = False
+    engine.info.frontend_open_orders = lambda address: []
     exchange_state["fills"] = [
         {"coin": "BTC", "time": now + 1_000, "dir": "Close Long",
          "oid": 52 if case == "tp-only" else 88,
@@ -1106,3 +1110,95 @@ def test_adopted_position_with_verified_stop_continues_trading(tmp_path, monkeyp
     assert engine.step(now + INTERVAL_MS["15m"]) == "open:long"
     assert engine.state.position is not None
     assert any(o[0] == "open" for o in orders)
+
+
+@pytest.mark.parametrize("filled_leg,filled_oid,filled_px,filled_pnl,orphan_oid,orphan_px", [
+    ("stop", 41, "99", "-1.0", 42, "105"),
+    ("target", 42, "105", "5.0", 41, "99"),
+])
+def test_exchange_close_cancels_orphan_opposite_trigger_and_allows_reentry(
+        tmp_path, monkeypatch, filled_leg, filled_oid, filled_px, filled_pnl, orphan_oid, orphan_px):
+    from hlbot.models import Position
+
+    resting = [
+        {"coin": "BTC", "oid": orphan_oid, "isTrigger": True, "reduceOnly": True, "triggerPx": orphan_px},
+        {"coin": "ETH", "oid": 999, "isTrigger": True, "reduceOnly": True, "triggerPx": "10"},
+    ]
+    engine, broker, now, orders, exchange_state = _live_engine_with_exchange_position(
+        tmp_path, monkeypatch, lambda: list(resting), strategy_side=Side.LONG)
+    original_cancel = broker.exchange.cancel
+
+    def cancel_and_remove(coin, oid):
+        resting[:] = [o for o in resting if not (o["coin"] == coin and o["oid"] == oid)]
+        return original_cancel(coin, oid)
+
+    broker.exchange.cancel = cancel_and_remove
+    engine.reconcile_start(now)
+    # Seed the live position with both resting triggers attached.
+    engine.state.halted_reason = None
+    engine.state.position = Position(Side.LONG, 1.0, 100.0, 99.0, 105.0, now - 60_000)
+    broker.stop_oid, broker.tp_oid = 41, 42
+    exchange_state["open"] = False
+    exchange_state["fills"] = [
+        {"coin": "BTC", "time": now - 1_000, "dir": "Close Long", "oid": filled_oid,
+         "sz": "1", "px": filled_px, "fee": "0.01", "closedPnl": filled_pnl}]
+
+    assert engine.step(now) == "exchange-close"
+    assert ("cancel", "BTC", orphan_oid) in orders
+    assert [o for o in resting if o["coin"] == "BTC"] == []
+    assert [o for o in resting if o["coin"] == "ETH"] == [
+        {"coin": "ETH", "oid": 999, "isTrigger": True, "reduceOnly": True, "triggerPx": "10"}]
+    assert engine.state.position is None
+    assert (broker.stop_oid, broker.tp_oid) == (None, None)
+    assert engine.state.halted_reason is None
+
+    # Clean orphan cancellation allows a subsequent entry on the next candle.
+    engine.info.last_ts += INTERVAL_MS["15m"]
+    engine.strategy = FakeStrategy(side=Side.LONG)
+    assert engine.step(now + INTERVAL_MS["15m"]) == "open:long"
+    assert any(o[0] == "open" for o in orders)
+
+
+@pytest.mark.parametrize("failure_mode", ["lookup-error", "cancel-rejected", "cancel-error"])
+def test_ambiguous_orphan_trigger_cancellation_halts_and_preserves_protection(
+        tmp_path, monkeypatch, failure_mode):
+    from hlbot.models import Position
+
+    orphan = [{"coin": "BTC", "oid": 42, "isTrigger": True, "reduceOnly": True, "triggerPx": "105"}]
+    triggers = (
+        (lambda: (_ for _ in ()).throw(RuntimeError("open orders unavailable")))
+        if failure_mode == "lookup-error" else orphan
+    )
+    engine, broker, now, orders, exchange_state = _live_engine_with_exchange_position(
+        tmp_path, monkeypatch, triggers, strategy_side=Side.LONG)
+    engine.reconcile_start(now)
+    engine.state.halted_reason = None
+    engine.state.position = Position(Side.LONG, 1.0, 100.0, 99.0, 105.0, now - 60_000)
+    broker.stop_oid, broker.tp_oid = 41, 42
+    exchange_state["open"] = False
+    exchange_state["fills"] = [
+        {"coin": "BTC", "time": now - 1_000, "dir": "Close Long", "oid": 41,
+         "sz": "1", "px": "99", "fee": "0.01", "closedPnl": "-1.0"}]
+
+    if failure_mode == "cancel-rejected":
+        broker.exchange.cancel = lambda coin, oid: {
+            "status": "ok", "response": {"data": {"statuses": [{"error": "cancel rejected"}]}}}
+    elif failure_mode == "cancel-error":
+        broker.exchange.cancel = lambda coin, oid: (_ for _ in ()).throw(RuntimeError("cancel timeout"))
+
+    assert engine.step(now) == "exchange-close"
+    assert engine.state.halted_reason is not None
+    assert "orphan trigger cleanup uncertain" in engine.state.halted_reason
+    assert engine.store.load(1000.0).halted_reason == engine.state.halted_reason
+    # Protection state must not be cleared on ambiguous cancellation.
+    assert (broker.stop_oid, broker.tp_oid) == (41, 42)
+    assert engine.state.position is not None
+    status = json.loads((tmp_path / "status.json").read_text())
+    assert status["halted"] == engine.state.halted_reason
+    assert status["blocked"] == engine.state.halted_reason
+
+    # Subsequent poll must not open any new entry.
+    engine.info.last_ts += INTERVAL_MS["15m"]
+    engine.strategy = FakeStrategy(side=Side.LONG)
+    engine.step(now + INTERVAL_MS["15m"])
+    assert not any(o[0] == "open" for o in orders)

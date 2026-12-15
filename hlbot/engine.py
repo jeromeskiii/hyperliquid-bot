@@ -236,7 +236,21 @@ class Engine:
             return None
         return pnl - fee, got, (notional / got if notional else mark), fee
 
-    def _check_live_closed(self, now_ms: int, mark: float, prior_equity: float) -> bool:
+    def _cancel_orphan_triggers(self) -> None:
+        orders = self.info.frontend_open_orders(self.broker.address)
+        for order in orders:
+            if (order.get("coin") != self.cfg.coin
+                    or not order.get("isTrigger")
+                    or not order.get("reduceOnly")):
+                continue
+            res = self.broker.exchange.cancel(self.cfg.coin, int(order["oid"]))
+            if (not isinstance(res, dict)
+                    or res.get("status") != "ok"
+                    or res.get("response", {}).get("data", {}).get("statuses") != ["success"]):
+                raise BrokerError(f"orphan trigger cancellation not confirmed: {res}")
+
+    def _check_live_closed(self, now_ms: int, mark: float, prior_equity: float,
+                           cleanup_triggers: bool = True) -> bool:
         if not isinstance(self.broker, LiveBroker) or not (self.state.position or self.state.pending_close):
             return False
         try:
@@ -250,6 +264,14 @@ class Engine:
                 self.store.save(self.state)
                 return True
             return False
+        if cleanup_triggers:
+            try:
+                self._cancel_orphan_triggers()
+            except Exception as cleanup_error:
+                self.state.halted_reason = f"orphan trigger cleanup uncertain: {cleanup_error}"
+                self.log(f"HALT: {self.state.halted_reason}")
+                self.store.save(self.state)
+                return True
         # Only complete exchange fill records may update realized PnL.
         pos = self.state.position
         if pos is None:
@@ -407,22 +429,13 @@ class Engine:
                                 raise BrokerError(self.state.halted_reason) from error
                             if exchange_pos is None:
                                 try:
-                                    orders = self.info.frontend_open_orders(self.broker.address)
-                                    for order in orders:
-                                        if (order.get("coin") != self.cfg.coin
-                                                or not order.get("isTrigger")
-                                                or not order.get("reduceOnly")):
-                                            continue
-                                        res = self.broker.exchange.cancel(self.cfg.coin, int(order["oid"]))
-                                        if (res.get("status") != "ok"
-                                                or res.get("response", {}).get("data", {}).get("statuses")
-                                                != ["success"]):
-                                            raise BrokerError(f"orphan trigger cancellation not confirmed: {res}")
+                                    self._cancel_orphan_triggers()
                                 except Exception as cleanup_error:
                                     self.state.halted_reason = f"trigger cleanup uncertain: {cleanup_error}"
                                     self.store.save(self.state)
                                     raise BrokerError(self.state.halted_reason) from error
-                                if self._check_live_closed(now_ms, mark, self.state.equity):
+                                if self._check_live_closed(now_ms, mark, self.state.equity,
+                                                           cleanup_triggers=False):
                                     self.write_status(self._blocked(now_ms, manual), mark)
                                     return "exchange-close"
                                 self.state.halted_reason = "trigger placement uncertain: exchange state unreadable"
