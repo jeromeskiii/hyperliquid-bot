@@ -365,7 +365,7 @@ class Engine:
                     self.log(f"opened {signal.side.value} {fill.size} @ {fill.price:.2f} "
                              f"stop={pos.stop:.2f} tp={pos.take_profit} "
                              f"atr={signal.atr:.5f} candles={len(candles)} "
-                             f"span={candles[0].ts}-{latest.ts}")
+                             f"span={candles[0].ts}-{latest.ts} reason={signal.reason}")
                     self.store.save(self.state)
                     self.write_status(None, mark)
                     return f"open:{signal.side.value}"
