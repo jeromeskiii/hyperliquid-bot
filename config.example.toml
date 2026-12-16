@@ -39,8 +39,9 @@ alert_webhook = ""           # POST {"text": ...} on guard trips; HL_ALERT_WEBHO
 
 # LLM strategy (only used when strategy = "llm"); the API key comes from the
 # environment, never from this file. One request per closed candle.
-llm_base_url = "https://api.venice.ai/api/v1"   # any OpenAI-compatible endpoint
-llm_model = "venice-uncensored"
-llm_api_key_env = "VENICE_API_KEY"
+llm_base_url = "https://api.martllm.com/v1"   # any OpenAI-compatible endpoint
+llm_model = "deepseek/deepseek-v4.1-flash-uncensored"
+llm_api_key_env = "MARTLLM_API_KEY"
 llm_temperature = 0.2
+llm_json_mode = false          # set true for models that support response_format
 llm_min_confidence = 0.6     # below this, the model's proposal is ignored
