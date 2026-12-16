@@ -112,29 +112,51 @@ collateral. The bot warns when perp equity is zero but spot USDC exists:
 .venv/bin/hlbot run --once          # one decision, then exit
 .venv/bin/hlbot run                 # continuous, Ctrl-C to stop
 .venv/bin/hlbot status              # last status JSON
+.venv/bin/hlbot review              # scorecard: trades, fees, funding, LLM cost/confidence
 ```
 
 Paper state lives in `data/<network>/<coin>/`. Paper equity starts at
 `equity_usd`; it is only a simulation.
 
-### Isolated 15m LLM forward run
+### Isolated live-matched LLM forward run (5m, $25)
 
-`deploy/run-paper-llm.sh` uses `data/config.paper-llm-15m.toml` and
-`data/paper-sol-llm-15m/`, separate from live and other paper runs. It refuses
-anything except paper/LLM/SOL/15m, reads `MARTLLM_API_KEY` from the environment
+The forward experiment must mirror what live actually trades, or it validates
+a different strategy. Live is LLM on 5m (the six real fills were 5m candles),
+so the paper run is too: same strategy, interval, poll cadence, and risk
+percentages, with `equity_usd = 25` mirroring the funded account (~$24) so
+min-notional skips, size rounding, and the ~3-stop daily loss limit surface
+here before they cost anything live.
+
+`deploy/run-paper-llm.sh` uses `data/config.paper-llm-5m.toml` and
+`data/paper-sol-llm-5m/`, separate from live and other paper runs. It refuses
+anything except paper/LLM/SOL/5m, reads `MARTLLM_API_KEY` from the environment
 or `~/.uberllm/key`, and supplies no exchange key or live-risk flag. The config
 is local and git-ignored; create it before running the helper.
 
 ```sh
 deploy/run-paper-llm.sh --once
-.venv/bin/python -m hlbot.cli status --config data/config.paper-llm-15m.toml --data-dir data/paper-sol-llm-15m
+.venv/bin/hlbot status --config data/config.paper-llm-5m.toml --data-dir data/paper-sol-llm-5m
+.venv/bin/hlbot review --config data/config.paper-llm-5m.toml --data-dir data/paper-sol-llm-5m
 ```
 
 For launchd, substitute `__ROOT__` and `__HOME__` in
-`deploy/com.hlbot.paper-llm-15m.plist.template`. Logs go to
-`~/Library/Logs/hlbot/paper-llm-15m.{out,err}.log`. The job restarts on failure
-and runs until unloaded; review it after 48–72 hours. This experiment does not
-clear the live `KILL` file or change the live config.
+`deploy/com.hlbot.paper-llm-5m.plist.template`. Logs go to
+`~/Library/Logs/hlbot/paper-llm-5m.{out,err}.log`. The job restarts on failure
+and runs until unloaded; review it after 48–72 hours with `hlbot review`
+(trade counts, gross vs fees vs funding, expectancy, profit factor, and each
+entry's raw model confidence). This experiment does not clear the live `KILL`
+file or change the live config. The earlier 15m/$10k run was retired
+2026-12-16; its notes are in `data/paper-sol-llm-15m/experiment.md`.
+
+## LLM cost and confidence
+
+With `strategy = "llm"`, every real API call appends one JSON line to
+`<data-dir>/llm_log.jsonl` (tokens, estimated USD from `llm_price_*`, the
+proposed side, and the **raw** confidence before the floor gate), and
+`status.json` carries running `llm_calls` / `llm_est_usd` totals. Cached
+candles are not re-billed. `hlbot review` prices the run and joins entry
+confidence to trade outcomes; `tools/RESULTS.md`-style backtests stay the
+place for edge.
 
 ## Backtest
 
