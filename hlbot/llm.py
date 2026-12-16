@@ -94,12 +94,12 @@ def parse_decision(text: str) -> tuple[Side | None, float, str]:
     return side, confidence, thesis
 
 
-def market_summary(candles: Sequence[Candle]) -> tuple[str, float]:
+def market_summary(candles: Sequence[Candle], atr_period: int = 14) -> tuple[str, float]:
     """Compact OHLCV description plus the current ATR, for the prompt."""
     window = candles[-30:]
     lines = [f"{c.ts},{c.open:.6g},{c.high:.6g},{c.low:.6g},{c.close:.6g},{c.volume:.6g}"
              for c in window]
-    atrs = atr(candles, 14)
+    atrs = atr(candles, atr_period)
     current_atr = next((a for a in reversed(atrs) if a is not None), 0.0)
     closes = [c.close for c in candles]
     fast = ema(closes, 5)[-1]
@@ -108,7 +108,7 @@ def market_summary(candles: Sequence[Candle]) -> tuple[str, float]:
         f"Interval: {len(candles)} candles supplied (showing last {len(window)} as "
         f"ts,open,high,low,close,volume).\n" + "\n".join(lines) +
         f"\nEMA5={fast if fast is not None else 'n/a'} EMA13={slow if slow is not None else 'n/a'} "
-        f"ATR14={current_atr:.6g}"
+        f"ATR{atr_period}={current_atr:.6g}"
     )
     return summary, current_atr
 
@@ -127,10 +127,10 @@ class LlmStrategy:
         self.log = None
 
     def warmup(self) -> int:
-        return 32  # enough history for the EMA/ATR lines in the prompt
+        return max(32, self.cfg.atr_period + 1)
 
     def _user_prompt(self, candles: Sequence[Candle]) -> str:
-        summary, _ = market_summary(candles)
+        summary, _ = market_summary(candles, self.cfg.atr_period)
         latest = candles[-1]
         pos = ("flat" if self.position_side is None
                else f"holding {self.position_side.value}")
@@ -150,7 +150,7 @@ class LlmStrategy:
         if key in self._cache:
             return self._cache[key]
 
-        _, current_atr = market_summary(candles)
+        _, current_atr = market_summary(candles, self.cfg.atr_period)
         try:
             reply = self.client.complete(self._user_prompt(candles))
             side, confidence, thesis = parse_decision(reply)
@@ -159,7 +159,10 @@ class LlmStrategy:
             self._record(latest.ts, signal)
             return signal
 
-        if side is None or confidence < self.cfg.llm_min_confidence:
+        if side is Side.SHORT and not self.cfg.allow_short and self.position_side is not Side.LONG:
+            # An opposite signal closes a long; it must not open a short.
+            signal = Signal(None, "short-disabled", current_atr)
+        elif side is None or confidence < self.cfg.llm_min_confidence:
             signal = Signal(None, f"llm-none ({confidence:.2f}): {thesis}", current_atr)
         else:
             signal = Signal(side, f"llm ({confidence:.2f}): {thesis}", current_atr)

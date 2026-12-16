@@ -65,11 +65,49 @@ def test_warmup_returns_none_signal():
     assert signal.reason == "warmup"
 
 
-def test_llm_long_proposal_becomes_signal():
-    strategy, _ = make_strategy('{"side": "long", "confidence": 0.9, "thesis": "edge"}')
+@pytest.mark.parametrize("allow_short", [False, True])
+def test_llm_long_proposal_becomes_signal(allow_short):
+    strategy, _ = make_strategy('{"side": "long", "confidence": 0.9, "thesis": "edge"}',
+                                allow_short=allow_short)
     signal = strategy.evaluate(candles_from([100.0 + i for i in range(40)]))
     assert signal.side is Side.LONG
     assert "edge" in signal.reason
+
+
+@pytest.mark.parametrize("position,expected", [
+    (None, None), (Side.SHORT, None), (Side.LONG, Side.SHORT),
+])
+def test_short_disabled_blocks_entries_but_allows_long_exit(position, expected):
+    strategy, _ = make_strategy('{"side": "short", "confidence": 0.9}', allow_short=False)
+    strategy.position_side = position
+    assert strategy.evaluate(candles_from([100.0] * 40)).side is expected
+
+
+def test_short_enabled_still_allows_entry():
+    strategy, _ = make_strategy('{"side": "short", "confidence": 0.9}', allow_short=True)
+    assert strategy.evaluate(candles_from([100.0] * 40)).side is Side.SHORT
+
+
+def test_configured_atr_drives_signal_and_prompt():
+    from hlbot.indicators import atr
+
+    strategy, client = make_strategy('{"side": "long", "confidence": 0.9}', atr_period=3)
+    candles = candles_from([100.0] * 40)
+    candles[-1] = Candle(candles[-1].ts, 100.0, 110.0, 90.0, 100.0)
+    signal = strategy.evaluate(candles)
+    expected = atr(candles, 3)[-1]
+    assert signal.atr == pytest.approx(expected)
+    assert signal.atr != pytest.approx(atr(candles, 14)[-1])
+    assert f"ATR3={expected:.6g}" in client.prompts[0]
+
+
+def test_large_atr_period_waits_for_enough_history():
+    strategy, client = make_strategy('{"side": "long", "confidence": 0.9}', atr_period=50)
+    assert strategy.evaluate(candles_from([100.0] * 50)).reason == "warmup"
+    assert not client.prompts
+    signal = strategy.evaluate(candles_from([100.0] * 51))
+    assert signal.side is Side.LONG
+    assert signal.atr == pytest.approx(2.0)
 
 
 def test_low_confidence_is_ignored():

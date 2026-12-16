@@ -39,7 +39,12 @@ Requests are cached per closed candle, so cost is bounded by bar count.
 Default endpoint is Venice (`venice-uncensored`); any OpenAI-compatible
 `/chat/completions` endpoint works via `llm_base_url`/`llm_model`. Paper-test
 the LLM mode before live: model signals are slower and less deterministic than
-the cross, and `hlbot backtest` still runs the EMA strategy only.
+the cross. `hlbot backtest` supports `strategy = "ema"` only and rejects LLM
+mode rather than silently testing a different strategy. The Python `Backtester`
+accepts an injected strategy for replaying recorded decisions.
+
+LLM stops and sizing use the configured `atr_period`. With `allow_short = false`,
+short proposals can close an existing long but cannot open a short position.
 
 ## Layout
 
