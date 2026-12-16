@@ -117,6 +117,25 @@ collateral. The bot warns when perp equity is zero but spot USDC exists:
 Paper state lives in `data/<network>/<coin>/`. Paper equity starts at
 `equity_usd`; it is only a simulation.
 
+### Isolated 15m LLM forward run
+
+`deploy/run-paper-llm.sh` uses `data/config.paper-llm-15m.toml` and
+`data/paper-sol-llm-15m/`, separate from live and other paper runs. It refuses
+anything except paper/LLM/SOL/15m, reads `MARTLLM_API_KEY` from the environment
+or `~/.uberllm/key`, and supplies no exchange key or live-risk flag. The config
+is local and git-ignored; create it before running the helper.
+
+```sh
+deploy/run-paper-llm.sh --once
+.venv/bin/python -m hlbot.cli status --config data/config.paper-llm-15m.toml --data-dir data/paper-sol-llm-15m
+```
+
+For launchd, substitute `__ROOT__` and `__HOME__` in
+`deploy/com.hlbot.paper-llm-15m.plist.template`. Logs go to
+`~/Library/Logs/hlbot/paper-llm-15m.{out,err}.log`. The job restarts on failure
+and runs until unloaded; review it after 48–72 hours. This experiment does not
+clear the live `KILL` file or change the live config.
+
 ## Backtest
 
 ```sh
