@@ -53,6 +53,18 @@ def test_missing_config(tmp_path, monkeypatch):
     assert main(["status"]) == 1
 
 
+def test_backtest_rejects_llm_before_fetching_data(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.toml").write_text('strategy = "llm"\n')
+
+    def unexpected_info(*args, **kwargs):
+        raise AssertionError("LLM backtest must fail before network access")
+
+    monkeypatch.setattr("hlbot.cli.InfoClient", unexpected_info)
+    assert main(["backtest"]) == 1
+    assert "backtest supports only strategy = 'ema'" in capsys.readouterr().out
+
+
 def test_example_config_is_valid():
     from hlbot.config import load
 

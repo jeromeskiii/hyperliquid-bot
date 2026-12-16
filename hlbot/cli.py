@@ -191,6 +191,10 @@ def cmd_backtest(args) -> int:
     base = _cfg(args)
     cfg = validate(replace(base, coin=args.coin or base.coin,
                            interval=args.interval or base.interval))
+    if cfg.strategy != "ema":
+        print("FAIL: backtest supports only strategy = 'ema'; "
+              "LLM decisions require a recorded-signal replay strategy")
+        return 1
     end = int(time.time() * 1000)
     start = end - args.days * 86_400_000
     info = InfoClient(cfg.base_url)
