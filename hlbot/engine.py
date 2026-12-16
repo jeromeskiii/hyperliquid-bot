@@ -416,9 +416,25 @@ class Engine:
             return False
         return True
 
+    def _beacon(self) -> None:
+        """Tell an off-box watcher this process is still looping.
+
+        The local heartbeat reads ``status.json`` on this machine, so it dies
+        with the disk. A remote ``hlbot watch`` only sees this line, posted at
+        most every five minutes on the existing alert webhook.
+        """
+        now = time.monotonic()
+        last = getattr(self, "_beacon_mono", None)
+        if last is not None and now - last < 300:
+            return
+        self._beacon_mono = now
+        self.notify(
+            f"hlbot-beacon {self.cfg.network}/{self.cfg.coin}/{self.cfg.mode} {int(time.time())}")
+
     def run(self, once: bool = False) -> None:
         self.reconcile_start()
         while not self.stopping:
+            self._beacon()
             try:
                 outcome = self.step()
                 self.store.save(self.state)

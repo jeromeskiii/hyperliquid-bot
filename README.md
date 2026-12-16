@@ -28,7 +28,7 @@ with signal-on-close and next-open execution (no lookahead).
 
 ## LLM mode (abliterated)
 
-Set `strategy = "llm"` and export an API key (`VENICE_API_KEY` by default) to
+Set `strategy = "llm"` and export an API key (`MARTLLM_API_KEY` by default) to
 have an open-weight model propose each entry instead of the EMA cross. The
 model sees recent candles, EMAs, ATR and your account state, and must answer
 with strict JSON `{side, confidence, thesis}`. It only proposes: sizing, stops,
@@ -36,7 +36,8 @@ take-profits, day-loss, loss-streak and KILL guards all still apply, and a
 timeout, malformed reply or confidence below `llm_min_confidence` is a no-trade.
 Requests are cached per closed candle, so cost is bounded by bar count.
 
-Default endpoint is Venice (`venice-uncensored`); any OpenAI-compatible
+Default endpoint is MartLLM (`deepseek/deepseek-v4.1-flash-uncensored`, an
+uncensored DeepSeek); any OpenAI-compatible
 `/chat/completions` endpoint works via `llm_base_url`/`llm_model`. Paper-test
 the LLM mode before live: model signals are slower and less deterministic than
 the cross. `hlbot backtest` supports `strategy = "ema"` only and rejects LLM
@@ -60,7 +61,8 @@ hlbot/engine.py      loop, exits-first, reconciliation, status file
 hlbot/backtest.py    deterministic historical simulation
 hlbot/state.py       atomic JSON state, directory lock
 hlbot/alert.py       webhook alerts for guard trips and a silent loop
-hlbot/cli.py         init / doctor / account / transfer / backtest / run / status / halt / resume / heartbeat
+hlbot/watch.py       read-only stop check, off-host deadman, fill ledger, daily digest
+hlbot/cli.py         init / doctor / account / transfer / backtest / run / status / halt / resume / heartbeat / watch
 ```
 
 ## Install
@@ -221,7 +223,42 @@ The loop dying is invisible from inside, so watch it from outside: the heartbeat
 command is meant for a timer (`deploy/com.hlbot.heartbeat.plist.template` runs
 every five minutes). It exits 2 and alerts when `status.json` is older than
 `--max-age-seconds` (default `max(60, 3 * poll_seconds)`), and re-alerts at most
-once per limit. Load it with the bot and unload both together.
+once per limit. Load it with the bot and unload both together. That check dies
+with this Mac. A live loop also posts `hlbot-beacon <network>/<coin>/<mode> <unix>` to
+`alert_webhook` at most every five minutes, which is what another machine reads.
+A paper loop on the same coin does not satisfy the live check.
+
+### Watch (other machine, no key)
+
+`hlbot watch` is read-only. It does not sign and it does not import the order
+path. Point it at the same `config.toml` (it only needs `account_address`,
+`network`, `coin`, and the ntfy `alert_webhook`) and cron it somewhere that is
+not this checkout:
+
+```sh
+hlbot watch                  # one pass; exit 2 if a stop is missing or the beacon is stale
+hlbot watch --digest-now     # also print today's pnl / fees / funding / drawdown
+hlbot watch --loop           # only if that host has no cron
+```
+
+Each pass:
+
+- Reads positions and trigger orders from the public info API and requires a
+  reduce-only stop on the losing side of entry, sized to the whole position.
+  A take-profit alone does not count. A missing order size fails closed.
+- Appends new fills and funding rows to `watch-data/` (not `data/`). Losing
+  `state.json` does not lose this ledger.
+- Treats the newest `hlbot-beacon` on the ntfy topic, or the mtime of
+  `--status-file` when you pass one, as liveness. No beacon for 15 minutes
+  (override with `--max-age-seconds`) exits 2. A non-ntfy webhook cannot be
+  read back, so the deadman stays unconfigured unless you pass `--status-file`.
+- Once per UTC day, posts a digest: realized pnl, fees, funding, drawdown
+  versus `daily_loss_limit_pct`, naked positions, and — if you pass `--log-file`
+  — LLM decision counts (trade / hold / error).
+
+The beacon only exists after the running bot is restarted onto this code.
+Until then `watch` correctly reports that it has not seen one. Unload `watch`
+when you pause the bot, or it will page you for the silence.
 
 State is in `data/<network>/<coin>/state.json`. Back it up; deleting it loses the
 day guard and the bot adopts the exchange position on the next start. The day's
@@ -274,7 +311,9 @@ exchange position, and the exchange-side stop keeps working while it is down.
   one poll late.
 - Alerts are webhook-only and best effort: a dead endpoint or an offline Mac
   loses them, and nothing retries. The heartbeat only proves the process is
-  writing status, not that the exchange path works.
+  writing status, not that the exchange path works. `hlbot watch` on another
+  host re-checks exchange stops and a beacon the loop posts; it still cannot
+  see a beacon the webhook never accepted.
 - The checkout lives on an external volume; if it unmounts at boot launchd cannot
   exec the helper at all. `run-hlbot.sh` waits for a late mount, but keeping the
   job loaded across an unplugged disk is still manual.

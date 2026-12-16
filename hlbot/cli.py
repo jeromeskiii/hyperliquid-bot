@@ -23,6 +23,7 @@ from .llm import LlmClient, LlmStrategy
 from .risk import Guard
 from .state import StateStore
 from .strategy import EmaAtrStrategy
+from .watch import exit_code, run_once
 
 ROOT = Path.cwd()
 
@@ -87,7 +88,8 @@ def _strategy(cfg: Config):
             raise ConfigError(
                 f"strategy = 'llm' needs {cfg.llm_api_key_env} set in the environment")
         client = LlmClient(cfg.llm_base_url, cfg.llm_model, api_key,
-                           temperature=cfg.llm_temperature)
+                           temperature=cfg.llm_temperature,
+                           json_mode=cfg.llm_json_mode)
         return LlmStrategy(cfg, client)
     return EmaAtrStrategy(cfg)
 
@@ -387,6 +389,57 @@ def cmd_resume(args) -> int:
     return 0
 
 
+def cmd_watch(args) -> int:
+    """Read-only pass: stops, beacon, fill ledger, at most one daily digest.
+
+    No key. Safe to cron on another machine. Exit 2 when a position is naked
+    or the bot beacon is stale. ``--loop`` is for a VM without a scheduler.
+    """
+    cfg = _cfg(args)
+    address = _account(cfg, args.address or "")
+    if not address:
+        print("FAIL: watch needs account_address, HL_ACCOUNT_ADDRESS, or --address")
+        return 1
+    watch_dir = Path(args.watch_dir).expanduser()
+    status = Path(args.status_file).expanduser() if args.status_file else None
+    log_file = Path(args.log_file).expanduser() if args.log_file else None
+    info = InfoClient(cfg.base_url)
+
+    def once() -> int:
+        report = run_once(
+            cfg, info, address, watch_dir,
+            max_age=args.max_age_seconds, since_days=args.since_days,
+            status_file=status, log_file=log_file,
+            digest_now=args.digest_now, alert=not args.no_alert)
+        for line in report.lines:
+            print(line)
+        if report.blind or report.beacon_problem or report.problems:
+            return exit_code(report)
+        return 0
+
+    if args.loop and args.interval < 30:
+        print("FAIL: --interval must be >= 30")
+        info.close()
+        return 1
+    try:
+        if not args.loop:
+            return once()
+        # --digest-now is a one-shot override. A loop must not re-send it.
+        forced = args.digest_now
+
+        def looped() -> int:
+            nonlocal forced
+            args.digest_now = forced
+            forced = False
+            return once()
+
+        while True:
+            looped()
+            time.sleep(args.interval)
+    finally:
+        info.close()
+
+
 def cmd_heartbeat(args) -> int:
     """Exit non-zero and alert when the loop has gone quiet.
 
@@ -481,6 +534,26 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--data-dir")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("watch", help="read-only stop check, deadman, fill ledger, daily digest")
+    common(p)
+    p.add_argument("--address")
+    p.add_argument("--watch-dir", default="watch-data")
+    p.add_argument("--max-age-seconds", type=int, default=900,
+                   help="beacon staleness limit (default 900)")
+    p.add_argument("--since-days", type=int, default=30,
+                   help="how far back to backfill the fill ledger on first run")
+    p.add_argument("--status-file", default="",
+                   help="optional local status.json; its mtime counts as a beacon")
+    p.add_argument("--log-file", default="",
+                   help="optional bot log; LLM decision counts go in the daily digest")
+    p.add_argument("--digest-now", action="store_true",
+                   help="print and send today's digest even if one was already sent")
+    p.add_argument("--no-alert", action="store_true")
+    p.add_argument("--loop", action="store_true",
+                   help="repeat forever (use cron unless this host has no scheduler)")
+    p.add_argument("--interval", type=int, default=300, help="seconds between --loop passes")
+    p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("heartbeat", help="fail and alert when the loop has gone quiet")
     common(p)

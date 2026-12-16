@@ -22,7 +22,7 @@ from .config import Config
 from .indicators import atr, ema
 from .models import Candle, Side, Signal
 
-VENICE_BASE_URL = "https://api.venice.ai/api/v1"
+MARTLLM_BASE_URL = "https://api.martllm.com/v1"
 
 SYSTEM_PROMPT = (
     "You are the signal generator of a disciplined perpetual-futures trading bot. "
@@ -43,12 +43,14 @@ class LlmClient:
     """Minimal OpenAI-compatible chat client. Swappable in tests."""
 
     def __init__(self, base_url: str, model: str, api_key: str,
-                 temperature: float = 0.2, timeout_s: float = 30.0) -> None:
+                 temperature: float = 0.2, timeout_s: float = 30.0,
+                 json_mode: bool = True) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.temperature = temperature
         self.timeout_s = timeout_s
+        self.json_mode = json_mode
 
     def complete(self, user_prompt: str) -> str:
         import httpx
@@ -59,7 +61,7 @@ class LlmClient:
                 json={
                     "model": self.model,
                     "temperature": self.temperature,
-                    "response_format": {"type": "json_object"},
+                    **({"response_format": {"type": "json_object"}} if self.json_mode else {}),
                     "messages": [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_prompt},

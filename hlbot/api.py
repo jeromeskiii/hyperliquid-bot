@@ -185,6 +185,34 @@ class InfoClient:
     def user_fills(self, address: str) -> list[dict[str, Any]]:
         return self._post({"type": "userFills", "user": address})
 
+    def user_fills_by_time(
+        self, address: str, start_ms: int, end_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """One page of fills from ``start_ms`` (the exchange caps the page)."""
+        payload: dict[str, Any] = {
+            "type": "userFillsByTime", "user": address, "startTime": int(start_ms),
+        }
+        if end_ms is not None:
+            payload["endTime"] = int(end_ms)
+        raw = self._post(payload)
+        if isinstance(raw, dict):
+            raise ApiError(f"userFillsByTime returned {raw}")
+        return list(raw)
+
+    def user_funding(
+        self, address: str, start_ms: int, end_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """One page of funding payments from ``start_ms``."""
+        payload: dict[str, Any] = {
+            "type": "userFunding", "user": address, "startTime": int(start_ms),
+        }
+        if end_ms is not None:
+            payload["endTime"] = int(end_ms)
+        raw = self._post(payload)
+        if isinstance(raw, dict):
+            raise ApiError(f"userFunding returned {raw}")
+        return list(raw)
+
     def portfolio(self, address: str) -> list[Any]:
         """Account-value and PnL history buckets (``day``, ``week``, ...)."""
         return self._post({"type": "portfolio", "user": address})

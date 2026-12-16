@@ -60,10 +60,11 @@ class Config:
     # LLM strategy (strategy = "llm"): the model proposes a side per closed
     # candle; sizing, stops and guards stay with the risk module.
     strategy: str = "ema"
-    llm_base_url: str = "https://api.venice.ai/api/v1"
-    llm_model: str = "venice-uncensored"
-    llm_api_key_env: str = "VENICE_API_KEY"
+    llm_base_url: str = "https://api.martllm.com/v1"
+    llm_model: str = "deepseek/deepseek-v4.1-flash-uncensored"
+    llm_api_key_env: str = "MARTLLM_API_KEY"
     llm_temperature: float = 0.2
+    llm_json_mode: bool = False   # response_format json_object; off for models that reject it
     llm_min_confidence: float = 0.6
 
     @property
