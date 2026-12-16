@@ -353,6 +353,90 @@ def cmd_status(args) -> int:
     return 0
 
 
+def _fmt_money(value) -> str:
+    return "-" if value is None else f"{value:+.4f}" if isinstance(value, float) else str(value)
+
+
+def cmd_review(args) -> int:
+    """Scorecard over one data directory: trades, costs, LLM decisions."""
+    from .review import load_decisions, scorecard
+
+    cfg = _cfg(args)
+    data_dir = _data_dir(cfg, args.data_dir)
+    start = args.start_equity if args.start_equity > 0 else cfg.equity_usd
+    if cfg.mode == "live" and args.start_equity <= 0:
+        print("note: live net is measured against config equity_usd, which is not the "
+              "funded amount; pass --start-equity for a meaningful net (residuals then "
+              "fold funding + transfers into funding/other)")
+    store = StateStore(data_dir / "state.json")
+    if not store.path.is_file():
+        print(f"no state at {store.path}")
+        return 1
+    state = store.load(cfg.equity_usd)
+    decisions = load_decisions(data_dir / "llm_log.jsonl")
+
+    status_path = data_dir / "status.json"
+    status: dict | None = None
+    if status_path.is_file():
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            status = loaded if isinstance(loaded, dict) else None
+        except json.JSONDecodeError:
+            status = None
+    unrealized = None
+    if status and status.get("position"):
+        # The loop's own mark-to-market, from its last poll. review never opens
+        # a network connection; a live price read is what backtest/watch are for.
+        unrealized = status["position"].get("unrealized")
+
+    sc = scorecard(state, decisions, start,
+                   llm_min_confidence=cfg.llm_min_confidence if cfg.strategy == "llm" else None)
+    if unrealized is not None and state.position is not None:
+        sc["unrealized"] = unrealized
+        sc["unrealized_source"] = "status.json"
+    sc_head = {"coin": cfg.coin, "interval": cfg.interval, "mode": cfg.mode,
+               "strategy": cfg.strategy, "network": cfg.network, "data_dir": str(data_dir)}
+    if args.json:
+        print(json.dumps({**sc_head, **sc}, indent=2))
+        return 0
+
+    print(f"{sc_head['coin']} {sc_head['interval']} {sc_head['mode']} ({sc_head['strategy']}) — {data_dir}")
+    pf = sc["profit_factor"]
+    print(f"equity {sc['start_equity']:.2f} -> {sc['equity']:.2f} | net {_fmt_money(sc['net_pnl'])} "
+          f"| gross {_fmt_money(sc['gross_pnl'])} fees -{sc['fees']:.4f} "
+          f"funding/other {_fmt_money(sc['funding_other'])}")
+    print(f"closed {sc['closed_trades']} | wins {sc['wins']} losses {sc['losses']} "
+          f"| win {sc['win_rate_pct']}% | PF {pf if pf != 'inf' else 'inf'} "
+          f"| expectancy {_fmt_money(sc['expectancy_usd'])}/trade")
+    if sc["open_entry"]:
+        o = sc["open_entry"]
+        print(f"open: {o['side']} {o['size']} @ {o['entry']:.6g} (entry fee {o['fee']:.4f})"
+              + (f" | unrealized {_fmt_money(sc['unrealized'])}" if sc.get("unrealized") is not None else ""))
+    if sc["fills_truncated"]:
+        print("note: fill history capped at 200 — older trades are missing")
+    if sc["state_counters"]["halted"]:
+        print(f"halted: {sc['state_counters']['halted']}")
+    llm = sc["llm"]
+    if llm["calls"]:
+        sides = llm["proposed_side"]
+        c = llm["confidences"]
+        print(f"llm: {llm['calls']} calls, est ${llm['est_usd']:.4f} "
+              f"({llm['in_tokens']} in / {llm['out_tokens']} out tokens), "
+              f"errors {llm['error_calls']}")
+        print(f"proposals: long {sides['long']} short {sides['short']} none {sides['none']} "
+              f"| conf n={c['n']} avg={c['avg']} min={c['min']} max={c['max']} "
+              f"| floor {c['floor']} blocked {c['floor_skips']}")
+        if sc["trades"]:
+            print("closed trades (entry conf -> net after all fees):")
+            for i, t in enumerate(sc["trades"], 1):
+                ec = f"{t['entry_confidence']:.2f}" if t["entry_confidence"] is not None else " n/a"
+                print(f"  {i:2d}. {t['side']:5s} {t['ts_open']} -> {t['ts_close']} "
+                      f"{t['reason']:10s} conf {ec} net {_fmt_money(t['net'])}")
+    else:
+        print("llm: no llm_log.jsonl records (pre-instrumentation run or ema strategy)")
+    return 0
+
+
 def cmd_halt(args) -> int:
     cfg = _cfg(args)
     path = _data_dir(cfg, args.data_dir)
@@ -534,6 +618,14 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--data-dir")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("review", help="scorecard over a run's state: trades, fees, LLM cost/confidence")
+    common(p)
+    p.add_argument("--data-dir")
+    p.add_argument("--start-equity", type=float, default=0.0,
+                   help="net-PnL baseline; for live this is what the account was funded with")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_review)
 
     p = sub.add_parser("watch", help="read-only stop check, deadman, fill ledger, daily digest")
     common(p)
