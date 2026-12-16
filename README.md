@@ -130,8 +130,9 @@ here before they cost anything live.
 `deploy/run-paper-llm.sh` uses `data/config.paper-llm-5m.toml` and
 `data/paper-sol-llm-5m/`, separate from live and other paper runs. It refuses
 anything except paper/LLM/SOL/5m, reads `MARTLLM_API_KEY` from the environment
-or `~/.uberllm/key`, and supplies no exchange key or live-risk flag. The config
-is local and git-ignored; create it before running the helper.
+or `~/.uberllm/key`, and supplies no exchange key or live-risk flag. The active
+config is git-ignored; copy the tracked `deploy/config.paper-llm-5m.example.toml`
+over it and set `alert_webhook` to page guard trips (or leave it empty).
 
 ```sh
 deploy/run-paper-llm.sh --once
