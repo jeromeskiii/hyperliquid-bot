@@ -143,3 +143,14 @@ def test_review_cli_without_state(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     assert main(["init"]) == 0
     assert main(["review", "--data-dir", str(tmp_path / "nowhere")]) == 1
+
+
+def test_truncated_history_suppresses_equity_bridge():
+    # 200 fills means the state store may have dropped older ones; the residual
+    # would silently absorb them, so the bridge must report nothing instead.
+    fills = [Fill(1, Side.LONG, 1, 100, 0.01, "entry"),
+             Fill(2, Side.LONG, 1, 101, 0.01, "tp", 0.99)] * 100
+    state = AccountState(equity=50.0, fills=fills)
+    sc = scorecard(state, [], 100.0)
+    assert sc["fills_truncated"] is True
+    assert sc["funding_other"] is None

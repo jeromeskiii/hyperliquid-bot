@@ -105,6 +105,12 @@ def scorecard(state: AccountState, decisions: list[dict], start_equity: float,
     else:
         profit_factor = "inf" if gross_win > 0 else 0.0
 
+    truncated = len(state.fills) >= 200
+    if truncated:
+        # The equity bridge needs every fill; with history capped away from the
+        # window, the residual would silently absorb lost trades.
+        funding_other = None
+
     proposals = [d for d in decisions if not d.get("error")]
     errors = [d for d in decisions if d.get("error")]
     confidences = [float(d["confidence"]) for d in proposals
@@ -145,7 +151,7 @@ def scorecard(state: AccountState, decisions: list[dict], start_equity: float,
         "win_rate_pct": round(len(wins) / closed * 100, 1) if closed else 0.0,
         "gross_pnl": round(gross_total, 4),
         "fees": round(fees_total, 4),
-        "funding_other": round(funding_other, 4),
+        "funding_other": None if funding_other is None else round(funding_other, 4),
         "expectancy_usd": round(net_total / closed, 4) if closed else None,
         "profit_factor": profit_factor,
         "avg_win": round(gross_win / len(wins), 4) if wins else None,
@@ -161,7 +167,7 @@ def scorecard(state: AccountState, decisions: list[dict], start_equity: float,
                            "realized_pnl": round(state.realized_pnl, 4),
                            "fees_paid": round(state.fees_paid, 4),
                            "halted": state.halted_reason},
-        "fills_truncated": len(state.fills) >= 200,
+        "fills_truncated": truncated,
         "llm": llm,
         "trades": trades,
     }
