@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from .config import Config
@@ -51,9 +53,14 @@ class LlmClient:
         self.temperature = temperature
         self.timeout_s = timeout_s
         self.json_mode = json_mode
+        # Token usage of the most recent call so the strategy can bill it.
+        # {"prompt_tokens": int, "completion_tokens": int}, or None when the
+        # endpoint never answered.
+        self.last_usage: dict[str, int] | None = None
 
     def complete(self, user_prompt: str) -> str:
         import httpx
+        self.last_usage = None
         try:
             resp = httpx.post(
                 f"{self.base_url}/chat/completions",
@@ -70,7 +77,16 @@ class LlmClient:
                 timeout=self.timeout_s,
             )
             resp.raise_for_status()
-            return resp.json()["choices"][0]["message"]["content"]
+            data = resp.json()
+            usage = data.get("usage") or {}
+            try:
+                self.last_usage = {
+                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                    "completion_tokens": int(usage.get("completion_tokens") or 0),
+                }
+            except (TypeError, ValueError):
+                self.last_usage = None
+            return data["choices"][0]["message"]["content"]
         except Exception as error:  # httpx errors, bad JSON, missing key
             raise LlmError(f"llm request failed: {error}") from error
 
@@ -127,6 +143,13 @@ class LlmStrategy:
         # The engine sets this so every decision (including holds and errors)
         # reaches the run log, not just entries.
         self.log = None
+        # The engine points this at ``<data-dir>/llm_log.jsonl``; each real API
+        # call appends one record (tokens, est cost, proposed side, raw
+        # confidence) so a review can price the run and join confidence to
+        # outcomes. Cached candle re-evaluations cost nothing and are not
+        # logged twice.
+        self.cost_path: Path | None = None
+        self.cost = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "est_usd": 0.0}
 
     def warmup(self) -> int:
         return max(32, self.cfg.atr_period + 1)
@@ -156,7 +179,9 @@ class LlmStrategy:
         try:
             reply = self.client.complete(self._user_prompt(candles))
             side, confidence, thesis = parse_decision(reply)
+            self._log_call(latest.ts, side.value if side else None, confidence, None)
         except LlmError as error:
+            self._log_call(latest.ts, None, None, f"{error}")
             signal = Signal(None, f"llm-error: {error}", current_atr)
             self._record(latest.ts, signal)
             return signal
@@ -176,3 +201,36 @@ class LlmStrategy:
         """Log every decision, so silence and a broken model are distinguishable."""
         if self.log:
             self.log(f"llm decision candle={candle_ts} {signal.reason}")
+
+    def _log_call(self, candle_ts: int, side: str | None, confidence: float | None,
+                  error: str | None) -> None:
+        """Price one API call: tokens, estimated cost, and the raw proposal.
+
+        The proposal is recorded before the confidence floor or the
+        short-disabled gate, so a review can compare what the model said
+        against what the guards did with it. Failure to write the log must
+        never stop trading.
+        """
+        usage = getattr(self.client, "last_usage", None) or {}
+        try:
+            pin = int(usage.get("prompt_tokens", 0) or 0)
+            pout = int(usage.get("completion_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            pin = pout = 0
+        est = (pin * self.cfg.llm_price_in_usd_per_mtok
+               + pout * self.cfg.llm_price_out_usd_per_mtok) / 1_000_000.0
+        self.cost["calls"] += 1
+        self.cost["prompt_tokens"] += pin
+        self.cost["completion_tokens"] += pout
+        self.cost["est_usd"] += est
+        if not self.cost_path:
+            return
+        record = {"ts": int(time.time() * 1000), "candle_ts": candle_ts, "side": side,
+                  "confidence": confidence, "in_tokens": pin, "out_tokens": pout,
+                  "est_usd": round(est, 6), "error": error}
+        try:
+            with open(self.cost_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record) + "\n")
+        except OSError as exc:  # a full disk must not stop trading
+            if self.log:
+                self.log(f"warn: llm cost log failed: {exc}")

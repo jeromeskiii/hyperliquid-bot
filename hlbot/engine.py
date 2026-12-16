@@ -41,6 +41,8 @@ class Engine:
         # Position-aware, log-aware strategies (the LLM one) get wired up here.
         if hasattr(self.strategy, "log") and self.strategy.log is None:
             self.strategy.log = self.log
+        if hasattr(self.strategy, "cost_path") and self.strategy.cost_path is None:
+            self.strategy.cost_path = self.data_dir / "llm_log.jsonl"
         self._alerted: str | None = None
         self.state = store.load(cfg.equity_usd)
         self.sz_decimals = broker.sz_decimals
@@ -86,6 +88,10 @@ class Engine:
             "trades": self.state.trades, "wins": self.state.wins, "losses": self.state.losses,
             "error": error,
         }
+        cost = getattr(self.strategy, "cost", None)
+        if isinstance(cost, dict):  # LLM strategy: what the calls have cost so far
+            payload["llm_calls"] = int(cost.get("calls", 0))
+            payload["llm_est_usd"] = round(float(cost.get("est_usd", 0.0)), 4)
         path = self.data_dir / "status.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")

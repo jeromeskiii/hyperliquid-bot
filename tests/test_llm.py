@@ -184,3 +184,131 @@ def test_llm_base_url_must_be_http():
 
 def test_default_strategy_is_ema():
     assert validate(Config()).strategy == "ema"
+
+
+# -- cost and confidence instrumentation -----------------------------------
+
+class UsageClient(FakeClient):
+    """FakeClient that also reports token usage, like LlmClient.last_usage."""
+
+    def __init__(self, reply, usage=None):
+        super().__init__(reply)
+        self.last_usage = ({"prompt_tokens": 1200, "completion_tokens": 90}
+                           if usage is None else usage)
+
+
+def make_cost_strategy(reply, tmp_path, **overrides):
+    base = dict(llm_price_in_usd_per_mtok=0.2, llm_price_out_usd_per_mtok=0.8)
+    base.update(overrides)
+    cfg = validate(Config(strategy="llm", **base))
+    client = UsageClient(reply)
+    strategy = LlmStrategy(cfg, client)
+    strategy.cost_path = tmp_path / "llm_log.jsonl"
+    return strategy, client
+
+
+def read_log(tmp_path):
+    import json as _json
+    text = (tmp_path / "llm_log.jsonl").read_text(encoding="utf-8")
+    return [_json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def test_call_logs_tokens_cost_and_confidence(tmp_path):
+    strategy, _ = make_cost_strategy('{"side": "short", "confidence": 0.62, "thesis": "lower"}',
+                                     tmp_path)
+    strategy.evaluate(candles_from([100.0] * 40))
+    records = read_log(tmp_path)
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["side"] == "short"
+    assert rec["confidence"] == 0.62
+    assert rec["in_tokens"] == 1200 and rec["out_tokens"] == 90
+    assert rec["est_usd"] == round((1200 * 0.2 + 90 * 0.8) / 1_000_000, 6)
+    assert rec["error"] is None
+    assert strategy.cost["calls"] == 1
+    assert abs(strategy.cost["est_usd"] - rec["est_usd"]) < 1e-9
+
+
+def test_cached_candle_is_not_billed_twice(tmp_path):
+    strategy, _ = make_cost_strategy('{"side": "long", "confidence": 0.9}', tmp_path)
+    candles = candles_from([100.0] * 40)
+    strategy.evaluate(candles)
+    strategy.evaluate(candles)
+    assert len(read_log(tmp_path)) == 1
+    assert strategy.cost["calls"] == 1
+
+
+def test_below_floor_proposal_keeps_raw_confidence(tmp_path):
+    strategy, _ = make_cost_strategy('{"side": "long", "confidence": 0.55, "thesis": "weak"}',
+                                     tmp_path)
+    strategy.evaluate(candles_from([100.0] * 40))
+    rec = read_log(tmp_path)[0]
+    assert rec["confidence"] == 0.55          # the floor gates trading, not logging
+
+
+def test_error_call_is_recorded(tmp_path):
+    strategy, _ = make_cost_strategy(LlmError("boom"), tmp_path)
+    strategy.evaluate(candles_from([100.0] * 40))
+    rec = read_log(tmp_path)[0]
+    assert rec["error"] and "boom" in rec["error"]
+    assert rec["side"] is None and rec["confidence"] is None
+    assert strategy.cost["calls"] == 1
+
+
+def test_unparseable_reply_bills_the_tokens_it_used(tmp_path):
+    strategy, client = make_cost_strategy("I think we should go long", tmp_path)
+    client.last_usage = {"prompt_tokens": 500, "completion_tokens": 40}
+    strategy.evaluate(candles_from([100.0] * 40))
+    rec = read_log(tmp_path)[0]
+    assert rec["in_tokens"] == 500  # the tokens were spent even though parsing failed
+
+
+def test_cost_log_failure_never_breaks_the_decision(tmp_path):
+    strategy, _ = make_cost_strategy('{"side": "long", "confidence": 0.9}', tmp_path)
+    strategy.cost_path = tmp_path / "no" / "such" / "dir" / "llm_log.jsonl"
+    signal = strategy.evaluate(candles_from([100.0] * 40))
+    assert signal.side is Side.LONG  # logged-but-broken cost path stays non-fatal
+
+
+def test_client_captures_usage_from_response(monkeypatch):
+    import httpx
+
+    from hlbot.llm import LlmClient
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "hi"}}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 7}}
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: Resp())
+    client = LlmClient("https://x.test/v1", "m", "k")
+    assert client.complete("p") == "hi"
+    assert client.last_usage == {"prompt_tokens": 11, "completion_tokens": 7}
+
+
+def test_client_usage_missing_stays_none(monkeypatch):
+    import httpx
+
+    from hlbot.llm import LlmClient
+
+    class Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "hi"}}]}
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: Resp())
+    client = LlmClient("https://x.test/v1", "m", "k")
+    client.complete("p")
+    assert client.last_usage == {"prompt_tokens": 0, "completion_tokens": 0}
+
+
+def test_negative_llm_price_rejected():
+    with pytest.raises(ConfigError, match="llm_price_in_usd_per_mtok"):
+        validate(Config(strategy="llm", llm_price_in_usd_per_mtok=-1))

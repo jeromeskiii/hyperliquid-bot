@@ -66,6 +66,11 @@ class Config:
     llm_temperature: float = 0.2
     llm_json_mode: bool = False   # response_format json_object; off for models that reject it
     llm_min_confidence: float = 0.6
+    # Reference prices for the per-call cost estimate in llm_log.jsonl,
+    # USD per million tokens. The gateway reprices, so these are an
+    # accounting aid, not a bill; 0 logs tokens with a zero estimate.
+    llm_price_in_usd_per_mtok: float = 0.0
+    llm_price_out_usd_per_mtok: float = 0.0
 
     @property
     def base_url(self) -> str:
@@ -115,6 +120,8 @@ def validate(cfg: Config) -> Config:
     _check(cfg.strategy in STRATEGIES, f"strategy must be one of {sorted(STRATEGIES)}")
     _check(0.0 <= cfg.llm_temperature <= 2.0, "llm_temperature must be in [0, 2]")
     _check(0.0 < cfg.llm_min_confidence <= 1.0, "llm_min_confidence must be in (0, 1]")
+    _check(cfg.llm_price_in_usd_per_mtok >= 0, "llm_price_in_usd_per_mtok must be >= 0")
+    _check(cfg.llm_price_out_usd_per_mtok >= 0, "llm_price_out_usd_per_mtok must be >= 0")
     if cfg.strategy == "llm":
         _check(bool(re.fullmatch(r"https?://\S+", cfg.llm_base_url)),
                "llm_base_url must be an http(s) URL")
