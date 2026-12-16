@@ -142,3 +142,16 @@ def test_transfer_calls_sdk(tmp_path, monkeypatch):
     assert calls["call"] == (5.0, True)
     assert calls["address"]
     assert main(["transfer", "--amount", "0"]) == 1
+
+
+def test_paper_llm_example_config_is_the_guard_tuple():
+    # deploy/run-paper-llm.sh refuses anything but paper/llm/SOL/5m and this
+    # env var; the tracked example must satisfy that guard after a copy.
+    from hlbot.config import load
+
+    root = Path(__file__).resolve().parent.parent
+    cfg = load(root / "deploy" / "config.paper-llm-5m.example.toml")
+    assert (cfg.mode, cfg.strategy, cfg.coin, cfg.interval) == ("paper", "llm", "SOL", "5m")
+    assert cfg.llm_api_key_env == "MARTLLM_API_KEY"
+    assert cfg.alert_webhook == ""            # template ships without a live topic
+    assert cfg.equity_usd == 25.0
