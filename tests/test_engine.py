@@ -665,3 +665,28 @@ def test_exchange_close_sums_split_fill_chunks(tmp_path, monkeypatch):
     assert fill.fee == pytest.approx(0.02)
     assert fill.pnl == pytest.approx(-0.07)
     assert engine.state.realized_pnl == pytest.approx(-0.07)
+
+
+def test_llm_cost_counters_wired_into_status_and_cost_log(tmp_path):
+    c = cfg()
+    info = FakeInfo(1_700_000_000_000)
+    store = StateStore(tmp_path / "state.json")
+    state = store.load(c.equity_usd)
+    broker = PaperBroker(c, 2, state)
+    strat = FakeStrategy()
+    strat.log = None
+    strat.cost_path = None
+    strat.cost = {"calls": 3, "prompt_tokens": 3600, "completion_tokens": 270,
+                  "est_usd": 0.01234}
+    engine = Engine(c, info, broker, store, strat, Guard(c), tmp_path, lambda m: None)
+    assert strat.cost_path == tmp_path / "llm_log.jsonl"  # engine wires the path
+    engine.write_status(None, 100.0)
+    payload = json.loads((tmp_path / "status.json").read_text())
+    assert payload["llm_calls"] == 3 and payload["llm_est_usd"] == 0.0123
+
+
+def test_ema_status_has_no_llm_fields(tmp_path):
+    engine, _, _ = build(tmp_path, 1_700_000_000_000)
+    engine.write_status(None, 100.0)
+    payload = json.loads((tmp_path / "status.json").read_text())
+    assert "llm_calls" not in payload

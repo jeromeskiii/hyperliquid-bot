@@ -45,3 +45,8 @@ llm_api_key_env = "MARTLLM_API_KEY"
 llm_temperature = 0.2
 llm_json_mode = false          # set true for models that support response_format
 llm_min_confidence = 0.6     # below this, the model's proposal is ignored
+# Reference prices (USD per million tokens) for the per-call cost estimate in
+# <data-dir>/llm_log.jsonl and status.json. The gateway reprices; these are an
+# accounting aid, not a bill. 0 keeps logging tokens with a zero estimate.
+llm_price_in_usd_per_mtok = 0.0
+llm_price_out_usd_per_mtok = 0.0
