@@ -557,3 +557,17 @@ Commands executed:
 - **Analyzer HTTP stack deduplication:** `hlbot/analyzer.py` uses `requests`
   separately from `hlbot/api.py` (`httpx` `InfoClient`) to preserve the optional
   dependency boundary; left unrefactored as out of scope.
+
+## Workspace cleanup & CI confirmation (analyzer batch, 2026-12-17)
+
+- **GitHub Actions CI (PR #13 on `be677da`):**
+  - `test (3.11)`: **316 passed** in 3.58s (0 failed, 0 skipped), `compileall` exit 0.
+  - `test (3.13)`: **316 passed** in 5.39s (0 failed, 0 skipped), `compileall` exit 0.
+- **Removed:** disposable `/tmp/hlbot-*` review artifacts (`/tmp/hlbot-analyze-time.out`,
+  `/tmp/hlbot-clean`, `/tmp/hlbot-clean-venv`, `/tmp/hlbot-clean2`,
+  `/tmp/hlbot-review-paper`, `/tmp/hlbot-review-reports`,
+  `/tmp/hlbot-review-reports2`, `/tmp/hlbot-watch-review`).
+- **Kept (gitignored):** `data/analyzer-hyperliquid/` (wallet caches),
+  `data/llm-replay-cache/` and `data/llm-experiment-ladder/` (replay
+  reproducibility), `data/live3/KILL` (active live halt guard), `reports/`,
+  `config.toml`, `keys/`, and `.venv/`.
