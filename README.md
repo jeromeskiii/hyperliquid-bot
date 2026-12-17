@@ -76,7 +76,6 @@ short proposals can close an existing long but cannot open a short position.
 - **5xx retry may repeat a billed call (medium, cost).** 429 and 5xx are retried because that matches the info client. A 500 can mean the provider already generated tokens. Follow-up: retry 5xx only when the gateway says the attempt was not billed.
 - **Timeout or other 4xx skips the candle (low).** Those are not retried, because a timeout may already have been billed and a 4xx is not transient. Follow-up: retry `ConnectTimeout` only after the gateway confirms connect timeouts are free.
 - **Unmapped exceptions leave the run loop (low).** `complete` no longer catches every error. A transport error outside the mapped set is not turned into a no-trade, and `Engine.run` only catches info and broker errors, so the process exits. Follow-up: when a new exception shows up as a process death, handle that type explicitly.
-- **Not part of this fix.** The Tests section below still records an older remediation count (172 passed). The Safety section still describes an external-volume checkout; this tree is on internal APFS. Left as written.
 
 ## Layout
 
@@ -103,8 +102,12 @@ Python 3.11+ is required (3.14 is what this was built and tested on).
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -e '.[dev]'
+.venv/bin/pip install -e '.[dev,analyzer]'
 ```
+
+Use `.venv/bin/pip install -e .` if you only want the core trading bot without
+optional `hlbot analyze` dependencies (`pandas`, `numpy`, `scipy`, `requests`,
+`matplotlib`, `pyarrow`).
 
 `config.toml`, `data/`, `keys/` and CSV output are git-ignored.
 
@@ -440,9 +443,10 @@ exchange position, and the exchange-side stop keeps working while it is down.
   writing status, not that the exchange path works. `hlbot watch` on another
   host re-checks exchange stops and a beacon the loop posts; it still cannot
   see a beacon the webhook never accepted.
-- The checkout lives on an external volume; if it unmounts at boot launchd cannot
-  exec the helper at all. `run-hlbot.sh` waits for a late mount, but keeping the
-  job loaded across an unplugged disk is still manual.
+- If the checkout lives on an external volume and unmounts at boot, launchd
+  cannot exec the helper at all. `run-hlbot.sh` waits for a late mount, but
+  keeping the job loaded across an unplugged disk is still manual. (This
+  checkout runs on internal APFS.)
 - A fresh process's first live aggressive order can be rejected with "wallet
   does not exist" until collateral has been held for perp (cause unconfirmed).
   The broker then rests and cancels a far limit, verifies both steps, and
@@ -476,23 +480,48 @@ Tests are hermetic: mocked HTTP and a fake exchange, no keys or network.
   tests/test_llm.py tests/test_llm_replay.py tests/test_engine.py \
   tests/test_paper_gates.py tests/test_regime_gates.py \
   tests/test_backtest.py tests/test_cli.py tests/test_config.py
+# GAP-001/002/004/006 (analyzer 429 exhaustion & truncation, corrupt parquet cache recovery, CI extra, offline coverage)
+.venv/bin/python -m pytest tests/test_analyzer.py tests/test_cli.py
+# Full suite (install with `pip install -e '.[dev,analyzer]'`, matching CI)
 .venv/bin/python -m pytest
 ```
 
-See `docs/remediation-report.md` for per-finding acceptance criteria. On branch
-`fix/llm-signal-guards` (2026-12-17) the full suite reported **296 passed /
-0 failed / 0 skipped / 0 blocked**. MED-1..3 remain covered by the first
-command; MED-4..9 by the LLM/engine/replay module set above.
+See `docs/remediation-report.md` for per-finding root causes, fixes, and
+acceptance criteria. On branch `feat/analyzer-hyperliquid` (2026-12-17):
 
-### Remaining risks (LLM batch)
+- Analyzer remediation changes: `hl_info()` now raises on exhausted 429/5xx
+  retries instead of returning `None`; partial fill fetches mark
+  `truncated=True`, skip caching errored snapshots, and surface a truncation
+  warning in report verdicts; first-page API failure raises an API error instead
+  of "No fills returned"; corrupt parquet caches (`fills`, `funding`, `candles`,
+  `btc_rv`) log recovery, unlink, and refetch with atomic `.tmp` writes; CI
+  installs `.[dev,analyzer]`; and `tests/test_analyzer.py` now runs 20 hermetic
+  offline tests.
+- Targeted analyzer/CLI run (`tests/test_analyzer.py tests/test_cli.py`):
+  **31 passed / 0 failed / 0 skipped / 0 blocked**.
+- Full suite (`.venv/bin/python -m pytest`): **316 passed / 0 failed /
+  0 skipped / 0 blocked** (`compileall -q hlbot` exit 0).
 
-- Daily spend cap and `llm_log.jsonl` estimates use configured `llm_price_*`, not
-  provider invoices; missing `usage` undercounts.
-- While a position is open, reverse/exit proposals can still bill until the
-  spend cap trips; stops remain the hard backstop.
-- Offline ladder first passes spend tokens; disk cache makes reruns free for the
-  same model/interval/candle set only.
-- Confidence floor may need an empirical keep/drop after joined outcomes; do not
-  raise strategy parameters from a short ladder alone.
-- Live must stay halted (`hlbot halt`) until a longer cached replay validates a
-  restart posture.
+### Remaining risks and deferred work
+
+- **Target deployment & rollback (`GAP-007` / `OPS-8`, blocked externally):**
+  Funded testnet entry/stop-out validation on the final commit, a documented
+  rollback drill, and loading `com.hlbot` / heartbeat launchd jobs remain
+  unperformed. Live trading stays halted (`data/live3/KILL`) and flat until
+  completed.
+- **Binance.US `get_json` 429 exhaustion (`GAP-003`, low, deferred):**
+  `hlbot/analyzer.py:get_json` raises `TypeError` after exhausting 429/5xx
+  retries on klines (caught and logged by `fetch_btc_daily_rv`).
+- **Analyzer auxiliary partial degradation (residual):** If funding, account, or
+  candle fetches fail after retries while fills succeed, the analyzer logs the
+  error, skips poisoning those caches, and renders a best-effort report. Mocked
+  offline tests assume current Hyperliquid/Binance.US response schemas.
+- **LLM cost & strategy risks (prior batch):** Daily spend cap and
+  `llm_log.jsonl` estimates use configured `llm_price_*`, not provider invoices
+  (missing `usage` undercounts); while a position is open, reverse/exit
+  proposals can still bill until the cap trips; offline ladder first passes
+  spend tokens; confidence floor needs joined outcomes before changing
+  parameters.
+- **Runtime certifi path (`GAP-008`, high after checkout move):** Moving a
+  checkout under a running process invalidates the cached `certifi` CA path
+  until the interpreter restarts.

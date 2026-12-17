@@ -74,6 +74,7 @@ def make_session() -> requests.Session:
 def hl_info(session, body: dict, timeout: int = 40, retries: int = 7):
     """POST to Hyperliquid /info with polite retry/backoff on 429/5xx."""
     last = None
+    last_status = None
     for attempt in range(retries):
         try:
             r = session.post(HL_INFO, json=body, timeout=timeout)
@@ -81,6 +82,7 @@ def hl_info(session, body: dict, timeout: int = 40, retries: int = 7):
                 time.sleep(0.12)
                 return r.json()
             if r.status_code == 429 or r.status_code >= 500:
+                last_status = r.status_code
                 wait = min(25.0, 1.5 * (2 ** attempt))
                 log(f"  hl {body.get('type')} HTTP {r.status_code}, sleeping {wait:.1f}s...")
                 time.sleep(wait)
@@ -94,7 +96,7 @@ def hl_info(session, body: dict, timeout: int = 40, retries: int = 7):
             time.sleep(min(15.0, 1.2 * (attempt + 1)))
     if last:
         raise last
-    return None
+    raise RuntimeError(f"hl {body.get('type')} failed after {retries} retries (HTTP {last_status})")
 
 
 def get_json(session, url, params=None, timeout=30, retries=4):
@@ -131,6 +133,13 @@ def save_json_cache(path: Path, data: dict) -> None:
     tmp.replace(path)
 
 
+def _save_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    df.to_parquet(tmp, index=False)
+    tmp.replace(path)
+
+
 def safe_float(x, default=0.0) -> float:
     try:
         v = float(x)
@@ -144,16 +153,22 @@ def safe_name(s: str) -> str:
 
 
 # ----------------------------------------------------------------------------- fetch fills
-def _fetch_paged_fills(session, wallet: str, typ: str, start_ms: int, max_rows: int, nested: bool):
+def _fetch_paged_fills_with_status(session, wallet: str, typ: str, start_ms: int, max_rows: int, nested: bool):
     """Fetch all fills for a type from start_ms using inclusive timestamp pagination."""
     rows = []
     seen = set()
     start = int(start_ms)
     end = int(time.time() * 1000) + 86_400_000
     pages = 0
+    errored = False
     while True:
         body = {"type": typ, "user": wallet, "startTime": start, "endTime": end}
-        js = hl_info(session, body)
+        try:
+            js = hl_info(session, body)
+        except (RuntimeError, requests.RequestException) as exc:
+            log(f"  {typ} fetch incomplete after retries: {exc}")
+            errored = True
+            break
         if not js or not isinstance(js, list):
             break
         pages += 1
@@ -176,7 +191,12 @@ def _fetch_paged_fills(session, wallet: str, typ: str, start_ms: int, max_rows: 
             log(f"  {typ}: {len(rows):,} fills fetched...")
         if pages >= 100:
             break
-    return rows, pages >= 100
+    return rows, bool(pages >= 100 or errored), errored
+
+
+def _fetch_paged_fills(session, wallet: str, typ: str, start_ms: int, max_rows: int, nested: bool):
+    rows, truncated, _ = _fetch_paged_fills_with_status(session, wallet, typ, start_ms, max_rows, nested)
+    return rows, truncated
 
 
 def load_fills(session, wallet: str, start_ms: int, max_trades: int, include_twap: bool, refresh: bool):
@@ -184,18 +204,23 @@ def load_fills(session, wallet: str, start_ms: int, max_trades: int, include_twa
     cache = DATA_DIR / "fills" / f"{wallet.lower()}_{flag}_{start_ms}.parquet"
     trunc_file = cache.with_suffix(".truncated")
     if cache.exists() and not refresh:
-        df = pd.read_parquet(cache)
-        if max_trades and len(df) > max_trades:
-            df = df.iloc[-max_trades:].reset_index(drop=True)
-            return df, True
-        return df, trunc_file.exists()
+        try:
+            df = pd.read_parquet(cache)
+            if max_trades and len(df) > max_trades:
+                df = df.iloc[-max_trades:].reset_index(drop=True)
+                return df, True
+            return df, trunc_file.exists()
+        except Exception as exc:
+            log(f"  corrupt fills cache {cache.name} ({exc}); refetching...")
+            cache.unlink(missing_ok=True)
+            trunc_file.unlink(missing_ok=True)
 
     log(f"Fetching fills for {wallet}...")
-    regular, trunc1 = _fetch_paged_fills(session, wallet, "userFillsByTime", start_ms, max_trades, False)
-    twap, trunc2 = [], False
+    regular, trunc1, err1 = _fetch_paged_fills_with_status(session, wallet, "userFillsByTime", start_ms, max_trades, False)
+    twap, trunc2, err2 = [], False, False
     if include_twap:
         log("Fetching TWAP slice fills...")
-        twap, trunc2 = _fetch_paged_fills(session, wallet, "userTwapSliceFillsByTime", start_ms, max_trades, True)
+        twap, trunc2, err2 = _fetch_paged_fills_with_status(session, wallet, "userTwapSliceFillsByTime", start_ms, max_trades, True)
 
     rows = []
     seen = set()
@@ -249,13 +274,13 @@ def load_fills(session, wallet: str, start_ms: int, max_trades: int, include_twa
     if max_trades and len(df) > max_trades:
         df = df.iloc[-max_trades:].reset_index(drop=True)
         truncated = True
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(cache, index=False)
-    if truncated:
-        trunc_file.write_text("1")
-    elif trunc_file.exists():
-        trunc_file.unlink()
-    log(f"Fetched {len(df):,} fills")
+    if not (err1 or err2):
+        _save_parquet_atomic(df, cache)
+        if truncated:
+            trunc_file.write_text("1")
+        elif trunc_file.exists():
+            trunc_file.unlink()
+    log(f"Fetched {len(df):,} fills" + (" (truncated)" if truncated else ""))
     return df, truncated
 
 
@@ -265,18 +290,21 @@ def fetch_funding(session, wallet: str, refresh: bool) -> pd.DataFrame:
     if cache.exists() and not refresh:
         try:
             return pd.read_parquet(cache)
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"  corrupt funding cache {cache.name} ({exc}); refetching...")
+            cache.unlink(missing_ok=True)
     rows = []
     seen = set()
     start = 0
     end = int(time.time() * 1000) + 86_400_000
     pages = 0
+    failed = False
     while True:
         try:
             js = hl_info(session, {"type": "userFunding", "user": wallet, "startTime": start, "endTime": end})
         except Exception as exc:
             log(f"userFunding failed: {exc}")
+            failed = True
             break
         if not js or not isinstance(js, list):
             break
@@ -310,11 +338,11 @@ def fetch_funding(session, wallet: str, refresh: bool) -> pd.DataFrame:
         df = pd.DataFrame(rows).drop_duplicates(subset=["time", "coin", "usdc"]).sort_values("time").reset_index(drop=True)
         df["dt"] = pd.to_datetime(df["time"], unit="ms", utc=True)
         df["date"] = df["dt"].dt.tz_localize(None).dt.normalize()
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        df.to_parquet(cache, index=False)
-    except Exception:
-        pass
+    if not failed:
+        try:
+            _save_parquet_atomic(df, cache)
+        except Exception:
+            pass
     log(f"Fetched {len(df):,} funding rows")
     return df
 
@@ -333,13 +361,16 @@ def fetch_account(session, wallet: str, refresh: bool) -> dict:
         "open_orders": {"type": "openOrders", "user": wallet},
         "portfolio": {"type": "portfolio", "user": wallet},
     }
+    failed = False
     for key, body in calls.items():
         try:
             out[key] = hl_info(session, body)
         except Exception as exc:
             log(f"{key} failed: {exc}")
+            failed = True
             out[key] = [] if key == "open_orders" else {}
-    save_json_cache(cache, out)
+    if not failed:
+        save_json_cache(cache, out)
     return out
 
 
@@ -356,12 +387,14 @@ def fetch_candles(session, coin: str, interval: str, start_ms: int, end_ms: int,
             out["t"] = pd.to_numeric(out["t"], errors="coerce")
             out["c"] = pd.to_numeric(out["c"], errors="coerce")
             return out.dropna(subset=["t", "c"]).sort_values("t").reset_index(drop=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"  corrupt candles cache {cache.name} ({exc}); refetching...")
+            cache.unlink(missing_ok=True)
 
     rows = []
     cur_end = int(end_ms)
     pages = 0
+    failed = False
     while cur_end > start_ms and pages < 25:
         try:
             js = hl_info(session, {
@@ -370,6 +403,7 @@ def fetch_candles(session, coin: str, interval: str, start_ms: int, end_ms: int,
             })
         except Exception as exc:
             log(f"  candles {coin} {interval} failed: {exc}")
+            failed = True
             break
         if not js or not isinstance(js, list):
             break
@@ -394,25 +428,30 @@ def fetch_candles(session, coin: str, interval: str, start_ms: int, end_ms: int,
             df[c] = pd.to_numeric(df[c], errors="coerce")
     df = df.dropna(subset=["t", "c"]).drop_duplicates("t", keep="last").sort_values("t").reset_index(drop=True)
     out = df[[c for c in ("t", "c", "o", "h", "l", "v") if c in df.columns]].copy()
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        out.to_parquet(cache, index=False)
-    except Exception:
-        pass
+    if not failed:
+        try:
+            _save_parquet_atomic(out, cache)
+        except Exception:
+            pass
     return out
 
 
 def fetch_btc_daily_rv(session, start_date: pd.Timestamp, end_date: pd.Timestamp, refresh: bool = False) -> pd.DataFrame:
     cache = DATA_DIR / "btc_rv" / f"{start_date.date()}_{end_date.date()}.parquet"
     if cache.exists() and not refresh:
-        out = pd.read_parquet(cache)
-        out["date"] = pd.to_datetime(out["date"])
-        return out
+        try:
+            out = pd.read_parquet(cache)
+            out["date"] = pd.to_datetime(out["date"])
+            return out
+        except Exception as exc:
+            log(f"  corrupt btc_rv cache {cache.name} ({exc}); refetching...")
+            cache.unlink(missing_ok=True)
     # Pull a week before start so 7d RV exists at the start of the PnL series.
     start_ms = int((start_date - pd.Timedelta(days=7)).timestamp() * 1000)
     end_ms = int((end_date + pd.Timedelta(days=1)).timestamp() * 1000)
     rows = []
     cur = start_ms
+    failed = False
     while cur < end_ms:
         try:
             js = get_json(session, f"{BINANCE_US}/klines", params={
@@ -420,6 +459,7 @@ def fetch_btc_daily_rv(session, start_date: pd.Timestamp, end_date: pd.Timestamp
             })
         except Exception as exc:
             log(f"binance.us klines failed: {exc}")
+            failed = True
             break
         if not js:
             break
@@ -441,8 +481,11 @@ def fetch_btc_daily_rv(session, start_date: pd.Timestamp, end_date: pd.Timestamp
     rv = k.groupby("date").agg(rv_daily=("ret", lambda r: float(np.sqrt(np.nansum(r ** 2)) * 100))).reset_index()
     rv["rv_ann_pct"] = rv["rv_daily"] * math.sqrt(365)
     rv["rv7"] = rv["rv_daily"].rolling(7, min_periods=3).mean()
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    rv.to_parquet(cache, index=False)
+    if not failed:
+        try:
+            _save_parquet_atomic(rv, cache)
+        except Exception:
+            pass
     return rv
 
 
@@ -1251,6 +1294,11 @@ def build_verdicts(summary, behavior, skill, regime):
     v = []
     if summary.get("n_fills", 0) == 0:
         return v
+    if summary.get("truncated"):
+        v.append(
+            "**Incomplete history (truncated)**: fill history was capped or interrupted by API errors; "
+            "totals and metrics may be understated."
+        )
     if behavior.get("style_label"):
         sl = behavior["style_label"]
         sl = sl[0].upper() + sl[1:] if sl else sl
@@ -1582,6 +1630,8 @@ def run(args) -> Path:
 
     fills, truncated = load_fills(session, wallet, start_ms, args.max_trades, not args.no_twap, args.refresh)
     if fills.empty:
+        if truncated:
+            raise RuntimeError("Fills fetch incomplete (Hyperliquid API rate-limited or failed); no fills retrieved.")
         raise RuntimeError("No fills returned. Wallet may be wrong or has no Hyperliquid trading history.")
 
     funding = fetch_funding(session, wallet, args.refresh)
