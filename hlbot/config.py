@@ -38,6 +38,11 @@ class Config:
     trend_ema: int = 200
     require_trend_filter: bool = True
     allow_short: bool = True
+    # An opposite proposal closes/reverses a held position. Default off: at
+    # small size opposite-signal exits were 4 losers of 5 in paper, they pay a
+    # second round of fees, and on live they bill LLM calls just to churn.
+    # Exits are the exchange-side stop/take-profit unless this is enabled.
+    reverse_exit: bool = False
     atr_period: int = 14
     stop_atr: float = 2.0
     take_profit_r: float = 1.5
@@ -74,6 +79,10 @@ class Config:
     llm_api_key_env: str = "MARTLLM_API_KEY"
     llm_temperature: float = 0.2
     llm_json_mode: bool = False   # response_format json_object; off for models that reject it
+    # Floor on the model's self-reported confidence. Measured over 235
+    # proposals it never fired (confidence sits in a narrow band) and tested
+    # not predictive, so 0 (disabled) is the recommended setting; selection is
+    # the deterministic entry gate's job. 0 disables.
     llm_min_confidence: float = 0.6
     # Retries for failures that are safe to repeat: connection errors before
     # a response, and HTTP 429/5xx. Timeouts are not retried (the call may
@@ -147,10 +156,8 @@ def validate(cfg: Config) -> Config:
            "paper_htf_ema must be an integer in [2, 500]")
     _check(math.isfinite(cfg.paper_trailing_atr) and cfg.paper_trailing_atr >= 0,
            "paper_trailing_atr must be finite and >= 0")
-    _check(cfg.mode == "paper" or (cfg.daily_new_entry_limit == 0 and cfg.paper_adx_min == 0
-                                  and cfg.paper_breakout_bars == 0 and cfg.paper_swing_lookback == 0
-                                  and cfg.paper_htf_multiple == 0 and cfg.paper_trailing_atr == 0),
-           "entry safeguards are paper-only")
+    _check(cfg.mode == "paper" or (cfg.daily_new_entry_limit == 0 and cfg.paper_trailing_atr == 0),
+           "daily_new_entry_limit and paper_trailing_atr are paper-only")
     _check(cfg.max_consecutive_losses >= 1, "max_consecutive_losses must be >= 1")
     _check(cfg.cooldown_minutes >= 0, "cooldown_minutes must be >= 0")
     _check(0 <= cfg.slippage_bps <= 200, "slippage_bps must be in [0, 200]")
@@ -162,7 +169,9 @@ def validate(cfg: Config) -> Config:
            "alert_webhook must be an http(s) URL or empty")
     _check(cfg.strategy in STRATEGIES, f"strategy must be one of {sorted(STRATEGIES)}")
     _check(0.0 <= cfg.llm_temperature <= 2.0, "llm_temperature must be in [0, 2]")
-    _check(0.0 < cfg.llm_min_confidence <= 1.0, "llm_min_confidence must be in (0, 1]")
+    _check(isinstance(cfg.reverse_exit, bool), "reverse_exit must be a boolean")
+    _check(0.0 <= cfg.llm_min_confidence <= 1.0,
+           "llm_min_confidence must be in [0, 1]; 0 disables the floor")
     _check(cfg.llm_retries >= 0, "llm_retries must be >= 0")
     _check(isinstance(cfg.llm_extra_body, dict), "llm_extra_body must be a TOML table")
     _check(cfg.llm_price_in_usd_per_mtok >= 0, "llm_price_in_usd_per_mtok must be >= 0")

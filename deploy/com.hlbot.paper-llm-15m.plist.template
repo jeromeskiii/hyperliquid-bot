@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Gated 15m paper run. Same install shape as the 5m template:
+    sed "s|__ROOT__|$PWD|g" deploy/com.hlbot.paper-llm-15m.plist.template \
+      > ~/Library/LaunchAgents/com.hlbot.paper-llm-15m.plist
+    plutil -lint ~/Library/LaunchAgents/com.hlbot.paper-llm-15m.plist
+    launchctl load ~/Library/LaunchAgents/com.hlbot.paper-llm-15m.plist
+  KeepAlive on non-zero exit is deliberate: a stale certifi path now exits
+  non-zero instead of trading blind, and launchd brings the process back.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.hlbot.paper-llm-15m</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>__ROOT__/deploy/run-paper-llm-15m.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>__ROOT__</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/hlbot/paper-llm-15m.out.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/hlbot/paper-llm-15m.err.log</string>
+</dict>
+</plist>

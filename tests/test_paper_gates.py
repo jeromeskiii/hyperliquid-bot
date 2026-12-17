@@ -27,6 +27,11 @@ def test_paper_gate_rejects_short_term_rally_below_dominant_trend():
     assert paper_entry_gate(cfg, candles, Side.LONG) == 'paper-trend'
 
 
-def test_paper_gates_rejected_in_live_config():
-    with pytest.raises(ConfigError, match='paper-only'):
-        validate(Config(mode='live', paper_adx_min=25))
+def test_entry_gates_allowed_in_live_but_execution_keys_stay_paper_only():
+    """Decision-time gates run on closed candles in either mode; entry-slot
+    accounting and local trail ratcheting are paper-execution features."""
+    validate(Config(mode='live', paper_adx_min=25, paper_breakout_bars=20,
+                    paper_swing_lookback=20, paper_htf_multiple=4))
+    for kw in ({"daily_new_entry_limit": 2}, {"paper_trailing_atr": 3.0}):
+        with pytest.raises(ConfigError, match='paper-only'):
+            validate(Config(mode='live', **kw))

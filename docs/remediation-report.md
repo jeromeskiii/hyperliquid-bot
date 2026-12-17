@@ -572,6 +572,50 @@ Commands executed:
   reproducibility), `data/live3/KILL` (active live halt guard), `reports/`,
   `config.toml`, `keys/`, and `.venv/`.
 
+## Cost & churn remediation (live-readiness batch, 2026-12-17)
+
+Evidence driving this batch: EMA backtests PF 0.56-0.92 at every tested
+cadence; paper 5m at live scale 19 trades, PF 0.89, expectancy -$0.018; the
+LLM confidence floor never fired on 235 proposals (band 0.61-0.72) and tested
+not predictive; deepseek tokens burned ~$0.28/day (~1.1R/day at $25, 8x the
+round-trip fee); opposite-signal exits were 4 losers of 5; a stale certifi path
+failed 47% of calls while the loop kept trading blind for 85 minutes.
+
+Implemented (1-4 of the agreed plan):
+
+- **Token bleed:** live config and the new forward paper config use
+  `venice-uncensored-1-2` with reasoning off (~$0.00026/call measured, was
+  ~$0.00096); `llm_daily_spend_cap_usd = 0.05` retained.
+- **Blind trading is fatal:** a stale certifi bundle now raises
+  `LlmUnavailable`, escapes `LlmStrategy.evaluate` uncached, and exits
+  non-zero so launchd `KeepAlive` restarts the interpreter. `GAP-008` closed
+  for supervised runs.
+- **Selectivity is deterministic:** `llm_min_confidence` accepts 0 (floor
+  disabled; the recommended setting). The ADX+EMA+breakout entry gate now runs
+  in live mode too (it only reads closed candles): `paper_regime_block` gates
+  before the call is paid for, `paper_entry_gate` judges the chosen side.
+  `daily_new_entry_limit` and `paper_trailing_atr` remain paper-only.
+- **Fee tax:** cadence moved 5m -> 15m (one third the decisions, wider stops;
+  round-trip fee share of R drops from ~13.4%); maker/limit entries are the
+  deliberate deferred option (needs fill-probability modeling to avoid paper
+  optimism).
+- **Churn:** `reverse_exit` defaults to false: while a position is held the
+  engine never asks the model (no token spend, no fee-paying opposite-signal
+  exit); exits belong to the exchange-side stop/take-profit. `Backtester`
+  mirrors this so replay evidence matches the engine.
+- **Forward gate:** `deploy/config.paper-llm-15m.example.toml` +
+  `run-paper-llm-15m.sh` + `com.hlbot.paper-llm-15m.plist.template`; loaded
+  into `data/paper-sol-llm-15m-gated/`. Live stays `KILL`ed until 100-200
+  forward trades print PF > 1.3, positive expectancy, max DD < 10% net of
+  fees and tokens, then a funded testnet pass (`OPS-8`) on the release SHA.
+
+Tests: full suite green locally (new coverage: LlmUnavailable escape/no-cache,
+regime gate applies to non-paper brokers, no-LLM-while-held + no reverse by
+default in engine and backtest, live-mode gate validation, floor range incl. 0).
+
+Not done from the plan: (5) long-bias audit, (6) is the forward gate above;
+maker entries deferred as stated.
+
 ---
 
 # Replay-cache key follow-up (2026-12-19)

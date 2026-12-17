@@ -142,8 +142,13 @@ class Backtester:
 
             history = candles[: j + 1]
             # Flat bars the entry gates would reject never reach the strategy,
-            # so an LLM replay is not billed for them (same order as the engine).
-            if (state.position is None and (
+            # so an LLM replay is not billed for them (same order as the
+            # engine). While a position is held the engine does not consult
+            # the model unless reverse_exit is on, and neither does the
+            # replay: exits belong to the stop/take-profit.
+            if state.position is not None and not self.cfg.reverse_exit:
+                signal = Signal(None, "hold", 0.0)
+            elif (state.position is None and (
                     paper_regime_block(self.cfg, history)
                     or (limit and entries_by_day.get(utc_day(candle.ts), 0) >= limit))):
                 signal = Signal(None, "gated", 0.0)

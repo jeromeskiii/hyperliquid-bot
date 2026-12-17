@@ -1,0 +1,65 @@
+# Template for data/config.paper-llm-15m-gated.toml (git-ignored live config).
+# Forward experiment for the live policy: paper/LLM/SOL/15m at funded size with
+# the deterministic entry gate, confidence floor off, and reverse-exit off.
+# Mirrors config.toml (live) so the paper pass IS the live gate. Never use this
+# state directory for live trading.
+network = "mainnet"
+mode = "paper"
+coin = "SOL"
+account_address = ""
+strategy = "llm"
+interval = "15m"
+ema_fast = 5
+ema_slow = 13
+trend_ema = 13
+require_trend_filter = false
+allow_short = true
+atr_period = 14
+stop_atr = 2.0
+take_profit_r = 2.0
+reverse_exit = false
+
+# Setup gate: ADX strength + EMA alignment, close beyond the prior 20 bars.
+# Runs before every LLM call; blocked bars cost zero tokens.
+paper_adx_min = 25.0
+paper_adx_period = 14
+paper_breakout_bars = 20
+paper_swing_lookback = 20
+paper_htf_multiple = 4
+paper_htf_ema = 20
+
+# Mirrors the funded live account (~$24) so min-notional skips, size rounding,
+# and the ~3-stop daily loss limit show up in paper first.
+equity_usd = 25.0
+risk_per_trade_pct = 1.0
+max_leverage = 3.0
+max_notional_pct = 300.0
+min_notional_usd = 11.0
+daily_loss_limit_pct = 3.0
+max_consecutive_losses = 3
+cooldown_minutes = 60
+
+slippage_bps = 5.0
+taker_fee_bps = 4.5
+maker_fee_bps = 1.5
+max_spread_bps = 5.0
+poll_seconds = 15
+use_isolated_margin = true
+confirm_mainnet = true
+close_on_exit = false
+alert_webhook = ""            # set to your ntfy/webhook to page on guard trips
+
+# Venice uncensored, reasoning off (~16x cheaper than the deepseek config
+# that burned ~$0.28/day). Prices are MartLLM offers_now for the same model.
+llm_base_url = "https://api.venice.ai/api/v1"
+llm_model = "venice-uncensored-1-2"
+llm_api_key_env = "VENICE_API_KEY"
+llm_temperature = 0.2
+llm_json_mode = false
+# Floor off: it never fired over 235 proposals and was not predictive.
+llm_min_confidence = 0.0
+llm_extra_body = { reasoning = { enabled = false } }
+llm_price_in_usd_per_mtok = 0.131519
+llm_price_out_usd_per_mtok = 0.591833
+# Soft daily estimated-spend cap; 0 disables. Engine skips further LLM calls.
+llm_daily_spend_cap_usd = 0.05
