@@ -45,6 +45,15 @@ def test_chop_never_reaches_the_strategy_in_the_engine(tmp_path):
     assert engine.strategy.calls == 0
 
 
+def test_regime_gate_skips_llm_for_live_brokers_too(tmp_path):
+    """The setup gate protects the wallet in live mode, not just paper."""
+    now = 1_800_000_000_000
+    engine, _, _ = build(tmp_path, now, paper_adx_min=25)
+    engine.broker = object()  # not a PaperBroker: only the daily-cap branch is paper-only
+    flat = [Candle(now - 900_000 * i, 100, 100.4, 99.6, 100) for i in range(60, 0, -1)]
+    assert engine._llm_skip_reason(None, flat, now) == "llm-skipped:paper-adx"
+
+
 def test_daily_cap_skips_strategy_before_the_call(tmp_path):
     now = 1_800_000_000_000
     engine, _, _ = build(tmp_path, now, daily_new_entry_limit=1)
@@ -124,6 +133,16 @@ def test_new_paper_settings_are_validated(field, value):
 
 
 def test_new_paper_settings_rejected_in_live():
-    for kw in ({"paper_htf_multiple": 4}, {"paper_trailing_atr": 3.0}):
+    # Trailing ratchets local state that live exits do not honour (the
+    # exchange owns the trigger), so it stays paper-only. The decision gates
+    # (htf/swing/adx/breakout) are allowed in live: they only read candles.
+    for kw in ({"paper_trailing_atr": 3.0}, {"daily_new_entry_limit": 2}):
         with pytest.raises(ConfigError, match="paper-only"):
             validate(Config(mode="live", **kw))
+    validate(Config(mode="live", paper_htf_multiple=4, paper_adx_min=25,
+                    paper_breakout_bars=20, llm_min_confidence=0.0,
+                    reverse_exit=False))
+    with pytest.raises(ConfigError, match="llm_min_confidence"):
+        validate(Config(llm_min_confidence=-0.1))
+    with pytest.raises(ConfigError, match="llm_min_confidence"):
+        validate(Config(llm_min_confidence=1.5))

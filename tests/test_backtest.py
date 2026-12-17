@@ -202,11 +202,29 @@ def test_trailing_r_uses_initial_risk_for_all_exit_paths(monkeypatch, side, trai
     signals = {candles[33].ts: Signal(side, 'recorded', 10.0)}
     if exit_mode == 'signal':
         signals[candles[34].ts] = Signal(Side.SHORT if side is Side.LONG else Side.LONG, 'reverse', 10.0)
-    result = Backtester(cfg(take_profit_r=0, slippage_bps=0, taker_fee_bps=0), 3,
+    options = dict(take_profit_r=0, slippage_bps=0, taker_fee_bps=0)
+    if exit_mode == 'signal':
+        options['reverse_exit'] = True  # opt-in: by default exits belong to stop/TP
+    result = Backtester(cfg(**options), 3,
                         strategy=RecordedStrategy(signals), trailing_atr=1).run(candles)
     assert result.trades == 1
     assert result.avg_r == pytest.approx(expected_r)
     assert result.expectancy == pytest.approx(expected_r)
+
+
+def test_reverse_exit_is_off_by_default_in_the_backtest(monkeypatch, side=Side.LONG):
+    """Without reverse_exit a recorded opposite signal never closes the trade."""
+    monkeypatch.setattr('hlbot.backtest.atr', lambda candles, period: [1.0] * len(candles))
+    candles = [Candle(i * 900_000, 100, 100, 100, 100) for i in range(37)]
+    candles[34] = Candle(candles[34].ts, 100, 103, 99, 102)
+    candles[35] = Candle(candles[35].ts, 103, 105, 102, 104)
+    candles[36] = Candle(candles[36].ts, 104, 104, 104, 104)
+    signals = {candles[33].ts: Signal(Side.LONG, 'recorded', 10.0),
+               candles[34].ts: Signal(Side.SHORT, 'reverse', 10.0)}
+    result = Backtester(cfg(take_profit_r=0, slippage_bps=0, taker_fee_bps=0), 3,
+                        strategy=RecordedStrategy(signals), trailing_atr=1).run(candles)
+    assert result.trades == 1
+    assert result.avg_r == pytest.approx(4 / 20)  # manual exit, not the 3R signal exit
 
 
 def test_injected_strategy_drives_the_backtest():

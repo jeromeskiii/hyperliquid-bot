@@ -146,13 +146,14 @@ class Engine:
     def _closed(self, now_ms: int) -> list[Candle]:
         interval_ms = INTERVAL_MS[self.cfg.interval]
         warmup = self.strategy.warmup()
-        if isinstance(self.broker, PaperBroker):
-            warmup = max(warmup, self.cfg.paper_breakout_bars + 1,
-                         2 * self.cfg.paper_adx_period if self.cfg.paper_adx_min else 0,
-                         self.cfg.ema_slow if self.cfg.paper_adx_min else 0,
-                         self.cfg.trend_ema if self.cfg.paper_adx_min and self.cfg.require_trend_filter else 0,
-                         self.cfg.paper_htf_multiple * (self.cfg.paper_htf_ema + 1),
-                         self.cfg.atr_period + 2 if self.cfg.paper_trailing_atr else 0)
+        # The entry gates and prompt context run in paper and live alike, so
+        # every broker fetches enough history to evaluate them.
+        warmup = max(warmup, self.cfg.paper_breakout_bars + 1,
+                     2 * self.cfg.paper_adx_period if self.cfg.paper_adx_min else 0,
+                     self.cfg.ema_slow if self.cfg.paper_adx_min else 0,
+                     self.cfg.trend_ema if self.cfg.paper_adx_min and self.cfg.require_trend_filter else 0,
+                     self.cfg.paper_htf_multiple * (self.cfg.paper_htf_ema + 1),
+                     self.cfg.atr_period + 2 if self.cfg.paper_trailing_atr else 0)
         start = now_ms - interval_ms * (warmup + 5)
         candles = self.info.candles(self.cfg.coin, self.cfg.interval, start, now_ms)
         return [c for c in candles if c.ts + interval_ms <= now_ms]
@@ -187,12 +188,13 @@ class Engine:
             return None
         if blocked:
             return f"llm-skipped:{blocked}"
-        if isinstance(self.broker, PaperBroker):
-            if self._daily_cap_reached(now_ms):
-                return "llm-skipped:daily-entry-limit"
-            regime = paper_regime_block(self.cfg, candles) if candles else None
-            if regime:
-                return f"llm-skipped:{regime}"
+        if isinstance(self.broker, PaperBroker) and self._daily_cap_reached(now_ms):
+            return "llm-skipped:daily-entry-limit"
+        # Deterministic setup gate first: if no side could pass the entry gate,
+        # a model reply could not become an entry, so do not pay to ask.
+        regime = paper_regime_block(self.cfg, candles) if candles else None
+        if regime:
+            return f"llm-skipped:{regime}"
         spend = getattr(self.strategy, "spend_blocked", None)
         if callable(spend) and spend():
             return "llm-skipped:llm-spend-cap"
@@ -418,9 +420,17 @@ class Engine:
                     pos.stop = (max(pos.stop, candle.close - gap) if pos.side is Side.LONG
                                 else min(pos.stop, candle.close + gap))
             if is_new and self.state.position:
-                # Live stops are exchange-side, so an opposite cross is the one
-                # exit this loop must perform itself. Still skip the LLM when
-                # the daily spend cap has already been hit.
+                if not self.cfg.reverse_exit:
+                    # Exits belong to the resting stop/take-profit (live:
+                    # exchange-side triggers; paper: check_candle above). An
+                    # opposite proposal is fee-paying churn at small size, and
+                    # asking for one bills tokens just to decline it, so while
+                    # a position is held this loop does not consult the model.
+                    self.write_status(blocked, mark)
+                    return "hold"
+                # reverse_exit on: an opposite signal is the one exit this
+                # loop performs itself. Still skip the LLM when the daily
+                # spend cap has already been hit.
                 spend = getattr(self.strategy, "spend_blocked", None)
                 if callable(spend) and spend():
                     self.write_status("llm-spend-cap", mark)
@@ -440,11 +450,12 @@ class Engine:
             signal = self.strategy.evaluate(candles)
             action = self._interpret_action(signal.side)
             if action == "enter" and signal.side and not blocked and self._fresh(latest, now_ms) and self._spread_ok():
-                if isinstance(self.broker, PaperBroker):
-                    entry_block = paper_entry_gate(self.cfg, candles, signal.side)
-                    if entry_block:
-                        self.write_status(entry_block, mark)
-                        return "flat"
+                # Deterministic setup gate in both modes: the regime block
+                # only pre-checks sides, the chosen side is judged here.
+                entry_block = paper_entry_gate(self.cfg, candles, signal.side)
+                if entry_block:
+                    self.write_status(entry_block, mark)
+                    return "flat"
                 sizing = size_position(self.cfg, self.state.equity, signal.side, mark,
                                        signal.atr, self.sz_decimals)
                 if sizing:

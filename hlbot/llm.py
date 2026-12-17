@@ -12,7 +12,10 @@ day/cooldown guards remain the engine and risk module's job; this file only
 proposes a side.
 
 Requests are cached per candle timestamp so a poll loop cannot double-spend
-tokens, and so a position change cannot re-bill the same bar.
+tokens, and so a position change cannot re-bill the same bar. A failure that
+can only be fixed by restarting the process (a stale certifi CA path from a
+moved checkout) is raised as ``LlmUnavailable`` instead of degrading to a
+silent no-trade, so the supervisor restarts the bot rather than trading blind.
 """
 
 from __future__ import annotations
@@ -46,6 +49,17 @@ SYSTEM_PROMPT = (
 
 class LlmError(RuntimeError):
     pass
+
+
+class LlmUnavailable(LlmError):
+    """A failure no retry inside this process can fix.
+
+    A stale certifi CA path (the checkout moved under the running process)
+    fails identically on every attempt until a fresh import. Trading while
+    every call is blind is worse than stopping: the engine lets this escape
+    so the supervisor (launchd KeepAlive) restarts the process and exits
+    non-zero.
+    """
 
 
 def venice_host(base_url: str) -> bool:
@@ -158,12 +172,13 @@ class LlmClient:
             except FileNotFoundError as error:
                 # ssl.create_default_context raises this when certifi's cached
                 # CA path is gone. Another attempt in this process opens the
-                # same path. Restart the process; do not retry.
-                raise LlmError(
+                # same path. Restart the process; do not retry, and do not
+                # let the engine degrade to a blind no-trade loop.
+                raise LlmUnavailable(
                     "llm request failed before a response (not retried). "
                     "certifi's CA path is fixed when this process imports it, "
                     "so a missing bundle fails the same way on every attempt; "
-                    f"only a process restart resolves a moved checkout: {error}"
+                    f"a restart is the only fix for a moved checkout: {error}"
                 ) from error
             except (KeyError, IndexError, TypeError, ValueError) as error:
                 raise LlmError(
@@ -302,6 +317,11 @@ class LlmStrategy:
             reply = self._complete(latest.ts, candles)
             side, confidence, thesis = parse_decision(reply)
             self._log_call(latest.ts, side.value if side else None, confidence, None)
+        except LlmUnavailable as error:
+            # Every call fails the same way until the process restarts. Do not
+            # cache a fake no-trade and keep the loop alive: exit non-zero.
+            self._log_call(latest.ts, None, None, f"{error}")
+            raise
         except LlmError as error:
             self._log_call(latest.ts, None, None, f"{error}")
             signal = Signal(None, f"llm-error: {error}", current_atr)

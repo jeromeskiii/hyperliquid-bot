@@ -33,7 +33,11 @@ have an open-weight model propose each entry instead of the EMA cross. The
 model sees recent candles, EMAs, ATR and your account state, and must answer
 with strict JSON `{side, confidence, thesis}`. It only proposes: sizing, stops,
 take-profits, day-loss, loss-streak and KILL guards all still apply, and a
-timeout, malformed reply or confidence below `llm_min_confidence` is a no-trade.
+timeout, malformed reply or confidence below `llm_min_confidence` is a no-trade
+(`0` disables the floor: measured over 235 proposals it never fired and tested
+not predictive — the deterministic entry gates do the selecting now). While a
+position is held the loop does not consult the model at all; exits belong to
+the stop/take-profit unless `reverse_exit = true`.
 Requests are cached per closed candle, so cost is bounded by bar count.
 
 Default endpoint is MartLLM (`deepseek/deepseek-v4.1-flash-uncensored`, an
@@ -48,8 +52,10 @@ Any other OpenAI-compatible `/chat/completions` endpoint works via
 429/5xx, retry twice with backoff. Timeouts are not retried (the call may
 already have been billed), and neither are other 4xx responses. A missing
 certifi CA bundle is not a retry problem: the path is fixed when the process
-imports certifi, so the same missing file fails every attempt until the
-process restarts. `llm_extra_body` adds model-specific fields to every
+imports certifi, so the same missing file fails every attempt. That failure is
+`LlmUnavailable`: it escapes the strategy, the process exits non-zero, and a
+`KeepAlive` supervisor restarts it with a fresh import instead of trading
+blind. `llm_extra_body` adds model-specific fields to every
 request. `model`, `messages`, and `temperature` win over it, so a stray
 `messages` key cannot replace the prompt. `response_format` and
 `venice_parameters`, when the client sets them, win the same way. Set
@@ -57,9 +63,12 @@ request. `model`, `messages`, and `temperature` win over it, so a stray
 traces as output tokens, which are ~75% of the bill on the default model.
 
 Read [`docs/break-even.md`](docs/break-even.md) before running LLM mode at small
-equity. At $25 the token burn is ~1.1R/day, which is 8x a round-trip fee, and
-`llm_min_confidence` never fires because the model's confidence sits in a
-narrow band above it.
+equity. At $25 the 5m/deepseek config burned ~1.1R/day in tokens, 8x a
+round-trip fee, and the model's confidence sat in a narrow band so any useful
+floor never fired. The current defaults cut every term: 15m cadence (one third
+the calls), the ADX+breakout gate answered before any call is made, no calls
+while a position is held, reasoning-off Venice (`~$0.0003/call measured, was
+~$0.001`), and the confidence floor disabled in favour of the gates.
 
 Paper-test
 the LLM mode before live: model signals are slower and less deterministic than
@@ -72,7 +81,7 @@ short proposals can close an existing long but cannot open a short position.
 
 ### Remaining risks
 
-- **Stale certifi path (high, only after the checkout moves under a running process).** The CA path is fixed when the process imports certifi. This change stops pretending a retry repairs it. The call becomes a no-trade, and every later call in that process fails the same way. Exiting so launchd starts a new interpreter was left alone: it would drop the loop, and a zero exit does not restart this job. Follow-up: on a missing CA bundle, exit non-zero so `KeepAlive` imports certifi again.
+- **Stale certifi path (was high after a checkout move; now fails loudly).** The CA path is fixed when the process imports certifi, so no in-process retry can repair it. It raises `LlmUnavailable`, which exits the process non-zero so a launchd `KeepAlive` job restarts a fresh interpreter; before this the loop traded blind on no-trade signals (observed: 47% of calls failing for 85 minutes). An unsupervised terminal run still just dies, with the reason in the message.
 - **5xx retry may repeat a billed call (medium, cost).** 429 and 5xx are retried because that matches the info client. A 500 can mean the provider already generated tokens. Follow-up: retry 5xx only when the gateway says the attempt was not billed.
 - **Timeout or other 4xx skips the candle (low).** Those are not retried, because a timeout may already have been billed and a 4xx is not transient. Follow-up: retry `ConnectTimeout` only after the gateway confirms connect timeouts are free.
 - **Unmapped exceptions leave the run loop (low).** `complete` no longer catches every error. A transport error outside the mapped set is not turned into a no-trade, and `Engine.run` only catches info and broker errors, so the process exits. Follow-up: when a new exception shows up as a process death, handle that type explicitly.
@@ -153,36 +162,39 @@ collateral. The bot warns when perp equity is zero but spot USDC exists:
 Paper state lives in `data/<network>/<coin>/`. Paper equity starts at
 `equity_usd`; it is only a simulation.
 
-### Isolated live-matched LLM forward run (5m, $25)
+### Isolated live-matched LLM forward run (15m gated, $25)
 
 The forward experiment must mirror what live actually trades, or it validates
-a different strategy. Live is LLM on 5m (the six real fills were 5m candles),
-so the paper run is too: same strategy, interval, poll cadence, and risk
-percentages, with `equity_usd = 25` mirroring the funded account (~$24) so
+a different strategy. Live is now LLM on 15m with the deterministic entry
+gate, confidence floor off, and `reverse_exit = false`, so the paper run is
+identical, with `equity_usd = 25` mirroring the funded account (~$24) so
 min-notional skips, size rounding, and the ~3-stop daily loss limit surface
 here before they cost anything live.
 
-`deploy/run-paper-llm.sh` uses `data/config.paper-llm-5m.toml` and
-`data/paper-sol-llm-5m/`, separate from live and other paper runs. It refuses
-anything except paper/LLM/SOL/5m, reads `MARTLLM_API_KEY` from the environment
-or `~/.uberllm/key`, and supplies no exchange key or live-risk flag. The active
-config is git-ignored; copy the tracked `deploy/config.paper-llm-5m.example.toml`
-over it and set `alert_webhook` to page guard trips (or leave it empty).
+`deploy/run-paper-llm-15m.sh` uses `data/config.paper-llm-15m-gated.toml` and
+`data/paper-sol-llm-15m-gated/`. It refuses anything except paper/LLM/SOL/15m
+with the gate on and `reverse_exit` off, reads `VENICE_API_KEY` from the
+environment or `~/.venice/env`, and supplies no exchange key or live-risk
+flag. The active config is git-ignored; copy the tracked
+`deploy/config.paper-llm-15m.example.toml` over it and set `alert_webhook` to
+page guard trips.
 
 ```sh
-deploy/run-paper-llm.sh --once
-.venv/bin/hlbot status --config data/config.paper-llm-5m.toml --data-dir data/paper-sol-llm-5m
-.venv/bin/hlbot review --config data/config.paper-llm-5m.toml --data-dir data/paper-sol-llm-5m
+deploy/run-paper-llm-15m.sh --once
+.venv/bin/hlbot status --config data/config.paper-llm-15m-gated.toml --data-dir data/paper-sol-llm-15m-gated
+.venv/bin/hlbot review --config data/config.paper-llm-15m-gated.toml --data-dir data/paper-sol-llm-15m-gated
 ```
 
 For launchd, substitute `__ROOT__` and `__HOME__` in
-`deploy/com.hlbot.paper-llm-5m.plist.template`. Logs go to
-`~/Library/Logs/hlbot/paper-llm-5m.{out,err}.log`. The job restarts on failure
-and runs until unloaded; review it after 48–72 hours with `hlbot review`
-(trade counts, gross vs fees vs funding, expectancy, profit factor, and each
-entry's raw model confidence). This experiment does not clear the live `KILL`
-file or change the live config. The earlier 15m/$10k run was retired
-2026-12-16; its notes are in `data/paper-sol-llm-15m/experiment.md`.
+`deploy/com.hlbot.paper-llm-15m.plist.template`. Logs go to
+`~/Library/Logs/hlbot/paper-llm-15m.{out,err}.log`. The job restarts on failure
+(and on a stale-certifi `LlmUnavailable`, by design) and runs until unloaded.
+The live gate is 100-200 trades net of fees and tokens at profit factor > 1.3
+and max drawdown < 10%. The 5m run (`deploy/run-paper-llm.sh`,
+`data/paper-sol-llm-5m/`) is retired evidence: 19 trades, PF 0.89, negative
+expectancy; its notes are in `data/paper-sol-llm-5m/experiment.md`. The
+earlier 15m/$10k run was retired 2026-12-16; its notes are in
+`data/paper-sol-llm-15m/experiment.md`.
 
 ### Separate 1h paper template
 
@@ -197,7 +209,13 @@ EMA periods and prior swing range, and does not include the held position.
 The reasoning-off option depends on provider support and does not guarantee any
 particular cost reduction.
 
-`daily_new_entry_limit` is paper-only and defaults to 0 (disabled); when set,
+The entry gates themselves (`paper_adx_min`, `paper_breakout_bars`,
+`paper_swing_lookback`, `paper_htf_multiple`/`paper_htf_ema`) only read closed
+candles, so they are valid in `mode = "live"` too and the live config uses
+them. `daily_new_entry_limit` and `paper_trailing_atr` stay paper-only
+(rejected in live): the first is entry-slot accounting, the second ratchets a
+local stop that live exchange-side triggers do not honour.
+`daily_new_entry_limit` defaults to 0 (disabled); when set,
 entry slots are persisted before opening, and uncertain accounting blocks new
 entries. Reservations may conservatively count failed opens. The limit does
 not block existing-position exits. A legacy state without a same-day count
@@ -520,12 +538,14 @@ acceptance criteria. On branch `feat/analyzer-hyperliquid` (2026-12-17):
   offline tests assume current Hyperliquid/Binance.US response schemas.
 - **LLM cost & strategy risks (prior batch):** Daily spend cap and
   `llm_log.jsonl` estimates use configured `llm_price_*`, not provider invoices
-  (missing `usage` undercounts); while a position is open, reverse/exit
-  proposals can still bill until the cap trips; offline ladder first passes
-  spend tokens; confidence floor needs joined outcomes before changing
-  parameters. Replay cache hits now require the same coin, interval, model and
-  prompt (`M1`); unkeyed legacy cache rows are ignored. Paper trailing-stop ATR
-  window length versus the backtester (`M2`) is deferred.
-- **Runtime certifi path (`GAP-008`, high after checkout move):** Moving a
+  (missing `usage` undercounts); offline ladder first passes
+  spend tokens. Reverse/exit churn is gone by default (`reverse_exit = false`:
+  the loop neither bills nor acts on a model call while a position is held),
+  and the recommended confidence floor is disabled in favour of deterministic
+  gates. Replay cache hits now require the same coin, interval, model and prompt
+  (`M1`); unkeyed legacy rows are ignored. Paper trailing-stop ATR window length
+  versus the backtester (`M2`) is deferred.
+- **Runtime certifi path (`GAP-008`, closed for supervised runs):** Moving a
   checkout under a running process invalidates the cached `certifi` CA path
-  until the interpreter restarts.
+  until the interpreter restarts. That is now `LlmUnavailable` -> non-zero
+  exit -> launchd `KeepAlive` restarts the process.

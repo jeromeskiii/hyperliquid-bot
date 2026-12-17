@@ -5,6 +5,7 @@ coin = "BTC"
 account_address = ""         # watch/trade this account (empty = the signing key's address)
 
 # Strategy
+strategy = "ema"             # ema | llm (llm asks a model per closed candle; guards still apply)
 interval = "15m"
 ema_fast = 12
 ema_slow = 48
@@ -14,6 +15,9 @@ allow_short = true
 atr_period = 14
 stop_atr = 2.0               # stop distance in ATRs
 take_profit_r = 1.5          # take profit in R multiples (0 disables)
+reverse_exit = false         # true: an opposite signal closes/reverses the position.
+                             # false (default): exits belong to the stop/take-profit;
+                             # the loop never bills the LLM while a position is held.
 
 # Sizing and portfolio guards
 equity_usd = 10000.0         # paper starting equity; live uses account equity
@@ -34,7 +38,42 @@ poll_seconds = 15
 use_isolated_margin = true
 confirm_mainnet = true       # live mainnet also needs --i-understand-live-risk
 close_on_exit = false        # market-close an open position on SIGINT/SIGTERM
+alert_webhook = ""           # POST {"text": ...} on guard trips; HL_ALERT_WEBHOOK wins
 
-# Alerts (optional; HL_ALERT_WEBHOOK overrides). Guard trips and a stale
-# heartbeat POST {"text": ...} here. Empty disables.
-alert_webhook = ""
+# LLM strategy (only used when strategy = "llm"); the API key comes from the
+# environment, never from this file. One request per closed candle.
+llm_base_url = "https://api.martllm.com/v1"   # any OpenAI-compatible endpoint
+llm_model = "deepseek/deepseek-v4.1-flash-uncensored"
+llm_api_key_env = "MARTLLM_API_KEY"
+# Venice instead: base https://api.venice.ai/api/v1, model venice-uncensored-1-2,
+# key env VENICE_API_KEY (or ~/.venice/key). The client disables Venice's own
+# system prompt, web search, and thinking traces on that host.
+llm_temperature = 0.2
+llm_json_mode = false          # set true for models that support response_format
+# Floor on the model's self-reported confidence. Measured over 235 proposals
+# it never fired (confidence sat in a narrow band) and was not predictive.
+# 0 disables it; selection is the deterministic entry gate's job.
+llm_min_confidence = 0.0
+# Model-specific request fields. Reasoning traces bill as output tokens.
+llm_extra_body = { reasoning = { enabled = false } }
+# Reference prices (USD per million tokens) for the per-call cost estimate in
+# <data-dir>/llm_log.jsonl and status.json. Read off GET /v1/models.
+llm_price_in_usd_per_mtok = 0.0
+llm_price_out_usd_per_mtok = 0.0
+# Soft daily estimated LLM spend cap (UTC). 0 disables. Engine skips further
+# LLM calls once the running estimate reaches the cap.
+llm_daily_spend_cap_usd = 0.0
+
+# Entry gates and prompt context. They only read closed candles, so they work
+# in paper AND live; with strategy = "llm" the regime gate runs BEFORE the
+# model call, so a bar that could not become an entry costs no tokens.
+# All off at 0. (daily_new_entry_limit and paper_trailing_atr below stay
+# paper-only: they touch entry-slot accounting and local stop ratcheting.)
+# paper_adx_min = 25.0          # ADX chop filter + close > fast EMA > slow EMA (and trend_ema)
+# paper_breakout_bars = 20      # entry must close beyond the prior N-bar high/low
+# paper_swing_lookback = 20     # prior N-bar high/low shown to the LLM
+# paper_htf_multiple = 4        # higher-timeframe trend shown to the LLM (4 bars per HTF bar)
+# paper_htf_ema = 20            # EMA period on the aggregated HTF closes
+# --- paper-only ---
+# daily_new_entry_limit = 2     # max new entries per UTC day
+# paper_trailing_atr = 3.0      # ratchet the stop to close -/+ N ATR after each bar

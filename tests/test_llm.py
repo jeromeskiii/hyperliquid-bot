@@ -421,14 +421,26 @@ def test_retry_error_is_the_last_one(monkeypatch):
 
 
 def test_missing_certifi_bundle_is_not_retried(monkeypatch):
-    from hlbot.llm import LlmClient
+    from hlbot.llm import LlmClient, LlmUnavailable
 
     state = _flaky_post(monkeypatch, failures=99,
                         error=FileNotFoundError(2, "No such file or directory"))
     client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=2)
-    with pytest.raises(LlmError, match="not retried"):
+    with pytest.raises(LlmUnavailable, match="not retried"):
         client.complete("decide")
     assert state["calls"] == 1
+
+
+def test_stale_certifi_escapes_the_strategy_instead_of_blind_trading():
+    """A certifi miss cannot be fixed in-process: it must surface as a fatal
+    error so the supervisor restarts, not a cached no-trade."""
+    from hlbot.llm import LlmUnavailable
+
+    strategy, _ = make_strategy(LlmUnavailable("certifi's CA path is gone"))
+    with pytest.raises(LlmUnavailable):
+        strategy.evaluate(candles_from([100.0 + i for i in range(40)]))
+    # Nothing was cached: the restart must re-evaluate, not replay a fake hold.
+    assert not strategy._cache
 
 
 @pytest.mark.parametrize("code", [400, 401, 404])

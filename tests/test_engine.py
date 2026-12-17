@@ -125,11 +125,26 @@ def test_paper_entry_cap_survives_restart_and_rolls_at_utc_day(tmp_path):
 
 def test_paper_entry_cap_preserves_signal_exit(tmp_path):
     now = 1_800_000_000_000
-    engine, _, info = build(tmp_path, now, daily_new_entry_limit=1)
+    engine, _, info = build(tmp_path, now, daily_new_entry_limit=1, reverse_exit=True)
     assert engine.step(now) == 'open:long'
     info.last_ts += INTERVAL_MS['15m']
     engine.strategy = FakeStrategy(Side.SHORT)
     assert engine.step(now + INTERVAL_MS['15m']) == 'reverse:signal'
+
+
+def test_no_reverse_exit_by_default_and_no_llm_while_held(tmp_path):
+    """Default policy: exits belong to stop/TP; holding never bills the model."""
+    now = 1_800_000_000_000
+    engine, _, info = build(tmp_path, now)
+    assert engine.step(now) == 'open:long'
+    assert engine.strategy.calls == 1
+    engine.state.position.stop = 1.0  # far away: nothing to exit
+    info.last_ts += INTERVAL_MS['15m']
+    engine.strategy = FakeStrategy(Side.SHORT)  # would reverse if allowed
+    assert engine.step(now + INTERVAL_MS['15m']) == 'hold'
+    assert engine.strategy.calls == 0  # not even asked
+    assert engine.state.position is not None
+    assert engine.state.position.side is Side.LONG
 
 
 def test_paper_entry_cap_blocks_unknown_legacy_accounting(tmp_path):
@@ -154,14 +169,15 @@ def test_paper_entry_cap_fails_closed_on_state_write_error(tmp_path, monkeypatch
 
 def test_paper_gates_block_flat_entry_but_not_opposite_signal_or_stop(tmp_path):
     now = 1_800_000_000_000
-    engine, _, info = build(tmp_path, now, paper_adx_min=25, paper_breakout_bars=10)
+    gated = dict(paper_adx_min=25, paper_breakout_bars=10, reverse_exit=True)
+    engine, _, info = build(tmp_path, now, **gated)
     assert engine.step(now) == 'flat'
     assert engine.state.position is None
-    engine.cfg = cfg()  # establish a position without the entry gates
+    engine.cfg = cfg(reverse_exit=True)  # establish a position without the entry gates
     info.last_ts += INTERVAL_MS['15m']
     engine.strategy = FakeStrategy()
     assert engine.step(now + INTERVAL_MS['15m']) == 'open:long'
-    engine.cfg = cfg(paper_adx_min=25, paper_breakout_bars=10)
+    engine.cfg = cfg(**gated)
     info.last_ts += INTERVAL_MS['15m']
     engine.strategy = FakeStrategy(Side.SHORT)
     assert engine.step(now + 2 * INTERVAL_MS['15m']) == 'reverse:signal'
@@ -394,7 +410,7 @@ def test_live_opposite_signal_closes(tmp_path, monkeypatch):
 
     monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
     now = 1_800_000_000_000
-    c = cfg(close_on_exit=True)
+    c = cfg(close_on_exit=True, reverse_exit=True)
     info = Info(now - INTERVAL_MS["15m"])
     broker = LiveBroker(c, info, object(), "0xabc", 2)
     store = StateStore(tmp_path / "state.json")
