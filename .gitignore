@@ -6,6 +6,7 @@ __pycache__/
 config.toml
 data/
 watch-data/
+reports/
 *.log
 keys/
 *.csv

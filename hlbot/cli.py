@@ -316,6 +316,24 @@ def cmd_account(args) -> int:
     return 0
 
 
+def cmd_analyze(args) -> int:
+    wallet = (args.wallet or args.address or "").strip()
+    if not wallet:
+        cfg = _cfg(args)
+        wallet = cfg.account_address
+    if not wallet:
+        print("error: wallet address required (pass one, --address, or set account_address)", file=sys.stderr)
+        return 1
+    try:
+        from .analyzer import run
+    except ImportError as error:
+        print(f"error: analyzer deps missing ({error}); install with: pip install -e '.[analyzer]'", file=sys.stderr)
+        return 1
+    args.wallet = wallet
+    print(run(args))
+    return 0
+
+
 def cmd_transfer(args) -> int:
     if args.amount <= 0:
         print("amount must be > 0")
@@ -657,6 +675,32 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--address")
     p.set_defaults(func=cmd_account)
+
+    p = sub.add_parser("analyze", help="forensic wallet report: behavior, skill vs luck, regime")
+    common(p)
+    p.add_argument("wallet", nargs="?", help="wallet address (default: --address or config account_address)")
+    p.add_argument("--address")
+    p.add_argument("--days", type=int, default=None,
+                   help="only fetch fills from the last N days (default: full history)")
+    p.add_argument("--max-trades", type=int, default=100_000,
+                   help="keep at most N most recent fills; 0 = unlimited")
+    p.add_argument("--fee-bps", type=float, default=0.0,
+                   help="hypothetical extra fee in bps on closed-trade volume")
+    p.add_argument("--mom-days", type=int, default=30,
+                   help="recent days of entries for entry-timing analysis")
+    p.add_argument("--mom-coins", type=int, default=8,
+                   help="max coins to fetch candles for entry timing")
+    p.add_argument("--no-momentum", action="store_true",
+                   help="skip entry-timing candle analysis")
+    p.add_argument("--no-twap", action="store_true",
+                   help="exclude TWAP slice fills")
+    p.add_argument("--refresh", action="store_true",
+                   help="ignore caches and refetch everything")
+    p.add_argument("--data-dir", default=None,
+                   help="cache directory (default: data/analyzer-hyperliquid)")
+    p.add_argument("--report-dir", default=None,
+                   help="report output directory (default: reports)")
+    p.set_defaults(func=cmd_analyze)
 
     p = sub.add_parser("backtest", help="run the strategy over historical candles")
     common(p)

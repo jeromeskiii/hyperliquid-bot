@@ -15,6 +15,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+analyzer = [
+  "pandas>=2.0",
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "requests>=2.28",
+  "matplotlib>=3.7",
+  "pyarrow>=14",
+]
 
 [project.scripts]
 hlbot = "hlbot.cli:main"
