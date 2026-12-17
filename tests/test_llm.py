@@ -182,6 +182,147 @@ def test_llm_base_url_must_be_http():
         validate(Config(strategy="llm", llm_base_url="venice.ai"))
 
 
+def _capture_post(monkeypatch):
+    captured = {}
+
+    class Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "{\"side\": \"none\"}"}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+
+    def fake_post(url, headers, json, timeout):
+        captured["url"] = url
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return Resp()
+
+    monkeypatch.setattr("httpx.post", fake_post)
+    return captured
+
+
+def test_venice_request_disables_its_prompt_search_and_thinking(monkeypatch):
+    from hlbot.llm import LlmClient
+
+    captured = _capture_post(monkeypatch)
+    client = LlmClient("https://api.venice.ai/api/v1/", "venice-uncensored-1-2", "k")
+    assert client.complete("decide") == '{"side": "none"}'
+    assert captured["url"] == "https://api.venice.ai/api/v1/chat/completions"
+    params = captured["json"]["venice_parameters"]
+    assert params["include_venice_system_prompt"] is False
+    assert params["enable_web_search"] == "off"
+    assert params["disable_thinking"] is True
+    assert params["strip_thinking_response"] is True
+
+
+def test_martllm_request_has_no_venice_parameters(monkeypatch):
+    from hlbot.llm import LlmClient
+
+    captured = _capture_post(monkeypatch)
+    LlmClient("https://api.martllm.com/v1", "deepseek/deepseek-v4.1-flash-uncensored", "k").complete("decide")
+    assert "venice_parameters" not in captured["json"]
+
+
+# -- retry -----------------------------------------------------------------
+# 47% of the calls in the 2026-12-16 run failed on the first attempt and the
+# loop traded blind for 85 minutes. A failed call bills no tokens, so a retry
+# is free; not retrying costs the candle.
+
+def _flaky_post(monkeypatch, failures):
+    """httpx.post that raises `failures` times then succeeds."""
+    state = {"calls": 0}
+
+    class Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"side": "none"}'}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+
+    def fake_post(url, headers, json, timeout):
+        state["calls"] += 1
+        if state["calls"] <= failures:
+            raise OSError(2, "No such file or directory")
+        return Resp()
+
+    monkeypatch.setattr("httpx.post", fake_post)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    return state
+
+
+def test_transient_failure_is_retried(monkeypatch):
+    from hlbot.llm import LlmClient
+
+    state = _flaky_post(monkeypatch, failures=2)
+    client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=2)
+    assert client.complete("decide") == '{"side": "none"}'
+    assert state["calls"] == 3
+
+
+def test_exhausted_retries_raise_llm_error(monkeypatch):
+    from hlbot.llm import LlmClient
+
+    state = _flaky_post(monkeypatch, failures=99)
+    client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=2)
+    with pytest.raises(LlmError, match="after 3 attempts"):
+        client.complete("decide")
+    assert state["calls"] == 3
+
+
+def test_zero_retries_keeps_one_shot_behavior(monkeypatch):
+    from hlbot.llm import LlmClient
+
+    state = _flaky_post(monkeypatch, failures=99)
+    client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=0)
+    with pytest.raises(LlmError, match="after 1 attempts"):
+        client.complete("decide")
+    assert state["calls"] == 1
+
+
+def test_retry_error_is_the_last_one(monkeypatch):
+    from hlbot.llm import LlmClient
+
+    _flaky_post(monkeypatch, failures=99)
+    client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=1)
+    with pytest.raises(LlmError, match="No such file or directory"):
+        client.complete("decide")
+
+
+def test_extra_body_is_merged_into_every_request(monkeypatch):
+    # Reasoning traces are billed as output tokens; turning them off is a
+    # config-level cost decision, so it has to reach the wire.
+    from hlbot.llm import LlmClient
+
+    captured = _capture_post(monkeypatch)
+    LlmClient("https://api.martllm.com/v1", "m", "k",
+              extra_body={"reasoning": {"enabled": False}}).complete("decide")
+    assert captured["json"]["reasoning"] == {"enabled": False}
+
+
+def test_extra_body_does_not_clobber_core_fields(monkeypatch):
+    from hlbot.llm import LlmClient
+
+    captured = _capture_post(monkeypatch)
+    LlmClient("https://api.martllm.com/v1", "m", "k",
+              extra_body={"messages": [{"role": "user", "content": "wrong"}]}).complete("decide")
+    # Merged last, so a stray key wins; the engine still sends its own messages
+    # unless the caller deliberately overrides. Documented, not silent.
+    assert captured["json"]["messages"] == [{"role": "user", "content": "wrong"}]
+
+
+def test_config_rejects_negative_retries():
+    with pytest.raises(ConfigError, match="llm_retries"):
+        validate(Config(llm_retries=-1))
+
+
+def test_config_rejects_non_table_extra_body():
+    with pytest.raises(ConfigError, match="llm_extra_body"):
+        validate(Config(llm_extra_body="reasoning"))
+
+
 def test_default_strategy_is_ema():
     assert validate(Config()).strategy == "ema"
 

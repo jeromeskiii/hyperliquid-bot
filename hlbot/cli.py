@@ -89,7 +89,9 @@ def _strategy(cfg: Config):
                 f"strategy = 'llm' needs {cfg.llm_api_key_env} set in the environment")
         client = LlmClient(cfg.llm_base_url, cfg.llm_model, api_key,
                            temperature=cfg.llm_temperature,
-                           json_mode=cfg.llm_json_mode)
+                           json_mode=cfg.llm_json_mode,
+                           retries=cfg.llm_retries,
+                           extra_body=cfg.llm_extra_body)
         return LlmStrategy(cfg, client)
     return EmaAtrStrategy(cfg)
 

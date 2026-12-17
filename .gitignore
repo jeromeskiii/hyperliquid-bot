@@ -12,3 +12,5 @@ keys/
 build/
 *.egg-info/
 dist/
+
+.DS_Store
