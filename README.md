@@ -44,9 +44,16 @@ uncensored DeepSeek). Venice is the other wired host: set
 `~/.venice/key`). On that host the client turns off Venice's injected system
 prompt, web search, and thinking traces so the reply stays the JSON contract.
 Any other OpenAI-compatible `/chat/completions` endpoint works via
-`llm_base_url`/`llm_model`. Failed calls retry twice with backoff (a failed
-call bills no tokens). `llm_extra_body` merges model-specific fields into every
-request — set `{ reasoning = { enabled = false } }` to stop paying for reasoning
+`llm_base_url`/`llm_model`. Connection errors before a response, and HTTP
+429/5xx, retry twice with backoff. Timeouts are not retried (the call may
+already have been billed), and neither are other 4xx responses. A missing
+certifi CA bundle is not a retry problem: the path is fixed when the process
+imports certifi, so the same missing file fails every attempt until the
+process restarts. `llm_extra_body` adds model-specific fields to every
+request. `model`, `messages`, and `temperature` win over it, so a stray
+`messages` key cannot replace the prompt. `response_format` and
+`venice_parameters`, when the client sets them, win the same way. Set
+`{ reasoning = { enabled = false } }` to stop paying for reasoning
 traces as output tokens, which are ~75% of the bill on the default model.
 
 Read [`docs/break-even.md`](docs/break-even.md) before running LLM mode at small
@@ -62,6 +69,14 @@ accepts an injected strategy for replaying recorded decisions.
 
 LLM stops and sizing use the configured `atr_period`. With `allow_short = false`,
 short proposals can close an existing long but cannot open a short position.
+
+### Remaining risks
+
+- **Stale certifi path (high, only after the checkout moves under a running process).** The CA path is fixed when the process imports certifi. This change stops pretending a retry repairs it. The call becomes a no-trade, and every later call in that process fails the same way. Exiting so launchd starts a new interpreter was left alone: it would drop the loop, and a zero exit does not restart this job. Follow-up: on a missing CA bundle, exit non-zero so `KeepAlive` imports certifi again.
+- **5xx retry may repeat a billed call (medium, cost).** 429 and 5xx are retried because that matches the info client. A 500 can mean the provider already generated tokens. Follow-up: retry 5xx only when the gateway says the attempt was not billed.
+- **Timeout or other 4xx skips the candle (low).** Those are not retried, because a timeout may already have been billed and a 4xx is not transient. Follow-up: retry `ConnectTimeout` only after the gateway confirms connect timeouts are free.
+- **Unmapped exceptions leave the run loop (low).** `complete` no longer catches every error. A transport error outside the mapped set is not turned into a no-trade, and `Engine.run` only catches info and broker errors, so the process exits. Follow-up: when a new exception shows up as a process death, handle that type explicitly.
+- **Not part of this fix.** The Tests section below still records an older remediation count (172 passed). The Safety section still describes an external-volume checkout; this tree is on internal APFS. Left as written.
 
 ## Layout
 
