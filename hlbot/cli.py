@@ -197,7 +197,7 @@ def cmd_backtest(args) -> int:
                            interval=args.interval or base.interval))
     if cfg.strategy != "ema":
         print("FAIL: backtest supports only strategy = 'ema'; "
-              "LLM decisions require a recorded-signal replay strategy")
+              "for LLM use `hlbot llm-replay`")
         return 1
     end = int(time.time() * 1000)
     start = end - args.days * 86_400_000
@@ -229,6 +229,75 @@ def cmd_backtest(args) -> int:
             for i, value in enumerate(curve):
                 handle.write(f"{i},{value}\n")
         print(f"equity curve: {args.csv}")
+    return 0
+
+
+def cmd_llm_replay(args) -> int:
+    """Offline cached LLM replay: fees + token costs, multi-window + walk-forward."""
+    from .llm_replay import report_dict, run_replay
+
+    base = _cfg(args)
+    overrides: dict = {
+        "coin": args.coin or base.coin,
+        "interval": args.interval or base.interval,
+        "strategy": "llm",
+        "mode": "paper",
+    }
+    if args.model:
+        overrides["llm_model"] = args.model
+    if args.reasoning_off:
+        body = dict(base.llm_extra_body)
+        body["reasoning"] = {"enabled": False}
+        overrides["llm_extra_body"] = body
+    cfg = validate(replace(base, **overrides))
+    api_key = os.environ.get(cfg.llm_api_key_env, "").strip()
+    if not api_key:
+        print(f"FAIL: set {cfg.llm_api_key_env} for live LLM calls (cache hits need no key "
+              "only when the cache already covers every candle)")
+        return 1
+    end = int(time.time() * 1000)
+    start = end - args.days * 86_400_000
+    info = InfoClient(cfg.base_url)
+    try:
+        sz_decimals = _sz_decimals(info, cfg)
+        candles = info.candles(cfg.coin, cfg.interval, start, end)
+    except (ApiError, ConfigError) as error:
+        print(f"FAIL: {error}")
+        return 1
+    client = LlmClient(cfg.llm_base_url, cfg.llm_model, api_key,
+                       temperature=cfg.llm_temperature,
+                       json_mode=cfg.llm_json_mode,
+                       retries=cfg.llm_retries,
+                       extra_body=cfg.llm_extra_body)
+    cache_dir = Path(args.cache_dir).expanduser()
+    try:
+        report = run_replay(cfg, candles, sz_decimals, client, cache_dir,
+                            n_windows=args.windows,
+                            funding_bps_hour=args.funding_bps_hour,
+                            walk_forward=not args.no_walk_forward)
+    except ValueError as error:
+        print(f"FAIL: {error}")
+        return 1
+    data = report_dict(report)
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(f"llm-replay {cfg.coin} {cfg.interval} model={cfg.llm_model} "
+              f"candles={len(candles)} windows={args.windows}")
+        for window in report.windows:
+            bt = window.backtest
+            print(f"  {window.label}: trades={bt['trades']} wr={bt['win_rate_pct']:.1f}% "
+                  f"fees={bt['fees_paid']:.2f} llm=${window.llm_est_usd:.4f} "
+                  f"net={window.net_equity_after_llm:.2f} "
+                  f"live_calls={window.live_calls} cache_hits={window.cache_hits}")
+        for fold in report.walk_forward:
+            test = fold["test"]
+            bt = test["backtest"]
+            print(f"  oos{fold['fold']}: trades={bt['trades']} wr={bt['win_rate_pct']:.1f}% "
+                  f"net={test['net_equity_after_llm']:.2f}")
+    if args.out:
+        Path(args.out).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        print(f"wrote {args.out}")
     return 0
 
 
@@ -598,6 +667,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--csv")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_backtest)
+
+    p = sub.add_parser("llm-replay", help="cached offline LLM replay (fees + token costs)")
+    common(p)
+    p.add_argument("--days", type=int, default=14)
+    p.add_argument("--coin")
+    p.add_argument("--interval", choices=sorted(MINUTES))
+    p.add_argument("--model", help="override llm_model for a ladder step")
+    p.add_argument("--reasoning-off", action="store_true",
+                   help="force llm_extra_body.reasoning.enabled = false")
+    p.add_argument("--windows", type=int, default=3)
+    p.add_argument("--no-walk-forward", action="store_true")
+    p.add_argument("--funding-bps-hour", type=float, default=0.0)
+    p.add_argument("--cache-dir", default="data/llm-replay-cache")
+    p.add_argument("--out", help="write the full JSON report to this path")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_llm_replay)
 
     p = sub.add_parser("run", help="trade (paper by default)")
     common(p)

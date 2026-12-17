@@ -180,6 +180,32 @@ entry's raw model confidence). This experiment does not clear the live `KILL`
 file or change the live config. The earlier 15m/$10k run was retired
 2026-12-16; its notes are in `data/paper-sol-llm-15m/experiment.md`.
 
+### Separate 1h paper template
+
+`deploy/config.paper-llm-1h.example.toml` is a separate paper-only template
+with an experimental 0.65 confidence threshold, 200-period trend EMA, ADX > 25,
+and a close beyond the prior 20 bars as an entry trigger. These are unproven
+filters, not evidence of an edge. The trend and breakout use 1h candles, not a
+separately fetched higher timeframe. Use a separate configuration and state
+directory; the 5m launcher deliberately rejects 1h. No 1h job or launcher is
+installed by this template. The LLM prompt uses the configured fast and slow
+EMA periods and prior swing range, and does not include the held position.
+The reasoning-off option depends on provider support and does not guarantee any
+particular cost reduction.
+
+`daily_new_entry_limit` is paper-only and defaults to 0 (disabled); when set,
+entry slots are persisted before opening, and uncertain accounting blocks new
+entries. Reservations may conservatively count failed opens. The limit does
+not block existing-position exits. A legacy state without a same-day count
+blocks entries until the next UTC day; if its accounting date is also missing,
+operator investigation is needed instead of guessing.
+
+For offline Python backtest experiments only, `Backtester(..., trailing_atr=3)`
+ratchets a stop from each closed candle's close and ATR, effective on the next
+bar. Set `take_profit_r=0` separately to compare a trail without a fixed target.
+The trail is disabled by default, is not exposed in the CLI, and does not change
+paper or live stops. No profitability or out-of-sample result is implied.
+
 ## LLM cost and confidence
 
 With `strategy = "llm"`, every real API call appends one JSON line to
@@ -188,7 +214,14 @@ proposed side, and the **raw** confidence before the floor gate), and
 `status.json` carries running `llm_calls` / `llm_est_usd` totals. Cached
 candles are not re-billed. `hlbot review` prices the run and joins entry
 confidence to trade outcomes; `tools/RESULTS.md`-style backtests stay the
-place for edge.
+place for edge. These figures are estimates, not provider billing limits: missing
+usage, timeouts, retries, stale prices, and failed log writes can undercount.
+`llm_daily_spend_cap_usd` (0 disables) stops further LLM calls for the UTC day
+once the running estimate reaches the cap; stops and take-profits still fire.
+While flat and entries are blocked (KILL / daily loss / cooldown), the engine
+does not call the LLM at all. Offline validation uses
+`hlbot llm-replay` (disk-cached replies, fees + token costs, non-overlapping
+windows and walk-forward OOS) and `tools/llm_experiment_ladder.py`.
 
 ## Backtest
 
@@ -416,12 +449,30 @@ Tests are hermetic: mocked HTTP and a fake exchange, no keys or network.
 ### Medium-finding remediation validation
 
 ```sh
+# MED-1..3 (funding replay, day baseline, trigger recovery)
 .venv/bin/python -m pytest tests/test_api.py tests/test_engine.py tests/test_live_broker.py
+# MED-4..9 (LLM skip-when-blocked, spend cap, position-blind prompt, replay, prices)
+.venv/bin/python -m pytest \
+  tests/test_llm.py tests/test_llm_replay.py tests/test_engine.py \
+  tests/test_paper_gates.py tests/test_regime_gates.py \
+  tests/test_backtest.py tests/test_cli.py tests/test_config.py
 .venv/bin/python -m pytest
 ```
 
-The commands above were run on this remediation branch: the targeted command
-reported **78 passed** and the full suite reported **172 passed**. The targeted
-coverage verifies historical paper funding and its fallback (MED-1), day-baseline
-adjustment for deposits/withdrawals and ledger failure (MED-2), and recovered
-trigger size/side validation (MED-3).
+See `docs/remediation-report.md` for per-finding acceptance criteria. On branch
+`fix/llm-signal-guards` (2026-12-17) the full suite reported **296 passed /
+0 failed / 0 skipped / 0 blocked**. MED-1..3 remain covered by the first
+command; MED-4..9 by the LLM/engine/replay module set above.
+
+### Remaining risks (LLM batch)
+
+- Daily spend cap and `llm_log.jsonl` estimates use configured `llm_price_*`, not
+  provider invoices; missing `usage` undercounts.
+- While a position is open, reverse/exit proposals can still bill until the
+  spend cap trips; stops remain the hard backstop.
+- Offline ladder first passes spend tokens; disk cache makes reruns free for the
+  same model/interval/candle set only.
+- Confidence floor may need an empirical keep/drop after joined outcomes; do not
+  raise strategy parameters from a short ladder alone.
+- Live must stay halted (`hlbot halt`) until a longer cached replay validates a
+  restart posture.

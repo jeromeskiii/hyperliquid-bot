@@ -14,3 +14,7 @@ build/
 dist/
 
 .DS_Store
+
+# Offline LLM replay artifacts
+data/llm-replay-cache/
+data/llm-experiment-ladder/

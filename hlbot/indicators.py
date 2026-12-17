@@ -27,6 +27,37 @@ def ema(values: Sequence[float], period: int) -> list[float | None]:
     return out
 
 
+def adx(candles: Sequence[Candle], period: int) -> float | None:
+    """Latest Wilder ADX, using only the supplied closed candles."""
+    if period < 2:
+        raise ValueError("period must be >= 2")
+    if len(candles) < 2 * period:
+        return None
+    tr, plus, minus = [], [], []
+    for prev, cur in zip(candles, candles[1:], strict=False):
+        up, down = cur.high - prev.high, prev.low - cur.low
+        plus.append(up if up > down and up > 0 else 0.0)
+        minus.append(down if down > up and down > 0 else 0.0)
+        tr.append(max(cur.high - cur.low, abs(cur.high - prev.close), abs(cur.low - prev.close)))
+    smooth_tr = sum(tr[:period])
+    smooth_plus, smooth_minus = sum(plus[:period]), sum(minus[:period])
+    dx = []
+    for i in range(period - 1, len(tr)):
+        if i >= period:
+            smooth_tr += tr[i] - smooth_tr / period
+            smooth_plus += plus[i] - smooth_plus / period
+            smooth_minus += minus[i] - smooth_minus / period
+        if smooth_tr <= 0:
+            dx.append(0.0)
+        else:
+            p, m = 100 * smooth_plus / smooth_tr, 100 * smooth_minus / smooth_tr
+            dx.append(100 * abs(p - m) / (p + m) if p + m else 0.0)
+    value = sum(dx[:period]) / period
+    for value_dx in dx[period:]:
+        value = (value * (period - 1) + value_dx) / period
+    return value
+
+
 def atr(candles: Sequence[Candle], period: int) -> list[float | None]:
     """Wilder's ATR. True range uses the previous close."""
     if period < 1:
@@ -44,3 +75,23 @@ def atr(candles: Sequence[Candle], period: int) -> list[float | None]:
         assert prev is not None
         out[i] = (prev * (period - 1) + ranges[i - 1]) / period
     return out
+
+
+def htf_trend(candles: Sequence[Candle], multiple: int, period: int) -> tuple[float, float, float] | None:
+    """(htf close, htf EMA, EMA change over the last HTF bar) from base candles.
+
+    Groups of ``multiple`` base bars are anchored on the newest closed candle,
+    so every HTF bar is complete and nothing from the future leaks in. Returns
+    None until ``period + 1`` HTF bars exist.
+    """
+    if multiple < 2 or period < 2:
+        raise ValueError("multiple and period must be >= 2")
+    bars = len(candles) // multiple
+    if bars < period + 1:
+        return None
+    closes = [candles[len(candles) - 1 - (bars - 1 - i) * multiple].close for i in range(bars)]
+    line = ema(closes, period)
+    now, prev = line[-1], line[-2]
+    if now is None or prev is None:
+        return None
+    return closes[-1], now, now - prev

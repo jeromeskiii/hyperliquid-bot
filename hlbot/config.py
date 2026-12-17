@@ -7,6 +7,7 @@ key comes from the environment or a mode-0600 key file.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
@@ -46,6 +47,14 @@ class Config:
     max_notional_pct: float = 50.0
     min_notional_usd: float = 11.0
     daily_loss_limit_pct: float = 3.0
+    daily_new_entry_limit: int = 0  # paper only; 0 disables
+    paper_adx_min: float = 0.0     # 0 disables ADX and directional EMA gate
+    paper_adx_period: int = 14
+    paper_breakout_bars: int = 0  # 0 disables prior-high/low breakout gate
+    paper_swing_lookback: int = 0  # 0 omits prior high/low prompt context
+    paper_htf_multiple: int = 0   # 0 omits higher-timeframe trend; N = N base bars per HTF bar
+    paper_htf_ema: int = 20       # EMA period on the aggregated higher-timeframe closes
+    paper_trailing_atr: float = 0.0  # 0 disables; ratchets the stop to close -/+ N ATR
     max_consecutive_losses: int = 3
     cooldown_minutes: int = 60
     slippage_bps: float = 5.0
@@ -82,6 +91,10 @@ class Config:
     # Read them off GET /v1/models pricing so the estimate is not fiction.
     llm_price_in_usd_per_mtok: float = 0.0
     llm_price_out_usd_per_mtok: float = 0.0
+    # Soft daily cap on estimated LLM spend (UTC day). 0 disables. When the
+    # running estimate reaches the cap, the engine skips further LLM calls
+    # for that day (stops/TP still fire; no new proposals are bought).
+    llm_daily_spend_cap_usd: float = 0.0
 
     @property
     def base_url(self) -> str:
@@ -119,6 +132,25 @@ def validate(cfg: Config) -> Config:
     _check(0 < cfg.max_notional_pct <= 1000, "max_notional_pct must be in (0, 1000]")
     _check(cfg.min_notional_usd >= 10, "min_notional_usd must be >= 10")
     _check(0 < cfg.daily_loss_limit_pct <= 100, "daily_loss_limit_pct must be in (0, 100]")
+    _check(type(cfg.daily_new_entry_limit) is int and cfg.daily_new_entry_limit >= 0,
+           "daily_new_entry_limit must be a non-negative integer")
+    _check(0 <= cfg.paper_adx_min < 100, "paper_adx_min must be in [0, 100)")
+    _check(type(cfg.paper_adx_period) is int and 2 <= cfg.paper_adx_period <= 1000,
+           "paper_adx_period must be an integer in [2, 1000]")
+    _check(type(cfg.paper_breakout_bars) is int and 0 <= cfg.paper_breakout_bars <= 1000,
+           "paper_breakout_bars must be an integer in [0, 1000]")
+    _check(type(cfg.paper_swing_lookback) is int and 0 <= cfg.paper_swing_lookback <= 1000,
+           "paper_swing_lookback must be an integer in [0, 1000]")
+    _check(type(cfg.paper_htf_multiple) is int and 0 <= cfg.paper_htf_multiple <= 100,
+           "paper_htf_multiple must be an integer in [0, 100]")
+    _check(type(cfg.paper_htf_ema) is int and 2 <= cfg.paper_htf_ema <= 500,
+           "paper_htf_ema must be an integer in [2, 500]")
+    _check(math.isfinite(cfg.paper_trailing_atr) and cfg.paper_trailing_atr >= 0,
+           "paper_trailing_atr must be finite and >= 0")
+    _check(cfg.mode == "paper" or (cfg.daily_new_entry_limit == 0 and cfg.paper_adx_min == 0
+                                  and cfg.paper_breakout_bars == 0 and cfg.paper_swing_lookback == 0
+                                  and cfg.paper_htf_multiple == 0 and cfg.paper_trailing_atr == 0),
+           "entry safeguards are paper-only")
     _check(cfg.max_consecutive_losses >= 1, "max_consecutive_losses must be >= 1")
     _check(cfg.cooldown_minutes >= 0, "cooldown_minutes must be >= 0")
     _check(0 <= cfg.slippage_bps <= 200, "slippage_bps must be in [0, 200]")
@@ -135,6 +167,7 @@ def validate(cfg: Config) -> Config:
     _check(isinstance(cfg.llm_extra_body, dict), "llm_extra_body must be a TOML table")
     _check(cfg.llm_price_in_usd_per_mtok >= 0, "llm_price_in_usd_per_mtok must be >= 0")
     _check(cfg.llm_price_out_usd_per_mtok >= 0, "llm_price_out_usd_per_mtok must be >= 0")
+    _check(cfg.llm_daily_spend_cap_usd >= 0, "llm_daily_spend_cap_usd must be >= 0")
     if cfg.strategy == "llm":
         _check(bool(re.fullmatch(r"https?://\S+", cfg.llm_base_url)),
                "llm_base_url must be an http(s) URL")

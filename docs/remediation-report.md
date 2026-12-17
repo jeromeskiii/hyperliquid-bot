@@ -143,7 +143,7 @@ trade; `hlbot review --config data/config.paper-llm-5m.toml --data-dir
 data/paper-sol-llm-5m` renders the scorecard with the confidence join; ntfy
 test POST returned 2xx.
 
-## Outstanding work (out of scope)
+## Outstanding work (out of scope) — as of ops batch @3460768
 
 - Paper/backtest liquidity, queue position, partial-fill, and void modeling.
 - Verification against testnet or funded mainnet exchange fills (OPS-8, deferred by priority).
@@ -151,5 +151,171 @@ test POST returned 2xx.
 - The Dec-18 scheduled review loop (`auto_jxwdqykhdne`) still names `data/paper-sol-llm-15m`; it is not editable from this desktop. Both experiment files carry SUPERSEDED pointers; the loop itself should be re-pointed to the 5m directory by its owner.
 - Subscriber-side confirmation that the ntfy test alert actually reached a device (OPS-7).
 - Heartbeat launchd job exit 78 remains an open separate ops issue.
-- Out-of-scope discovery: concurrent **uncommitted** working-tree changes (venice request handling in `hlbot/llm.py`, +43 lines of tests, README/config-example edits) belong to another session; intentionally left unstaged and uncommitted by this batch.
-- Local branch is 5 commits ahead of `origin/fix/llm-signal-guards`; no push was requested.
+
+---
+
+# LLM bleed / bias / offline replay batch (2026-12-17)
+
+Branch: `fix/llm-signal-guards`. Live halted (`hlbot halt`); paper/offline until
+replay validates. No live strategy stop/TP/risk parameter changes.
+
+## MED-4 — LLM called while entries cannot open
+
+- **Severity:** Medium
+- **Affected:** `hlbot/engine.py` (`step`, `_llm_skip_reason`), paper regime helper in `hlbot/strategy.py`
+- **Impact:** Under KILL, daily-loss, cooldown, daily entry cap, or a regime that
+  blocks every side, the flat loop still paid for a model proposal that could
+  never become an entry — burning prepaid LLM balance with zero trading value.
+- **Root cause:** `Engine.step` always called `strategy.evaluate` on a new closed
+  candle when flat, and only consulted `blocked` after the proposal returned.
+- **Recommended remediation:** Before evaluate, when flat, skip the LLM if
+  entries are blocked, the daily entry cap is already reached, `paper_regime_block`
+  says no side can pass the paper gates, or the daily spend cap is hit. Stops/TP
+  and opposite-signal exits while in a position still run.
+- **Acceptance criteria:** With a KILL file and a strategy that would otherwise
+  open, `step` returns flat and `strategy.calls == 0`
+  (`tests/test_engine.py::test_skips_strategy_when_flat_and_entries_blocked`).
+  Regime pre-skip covered by `tests/test_regime_gates.py`.
+- **Residual risk:** While a position is open, an opposite-signal evaluate can
+  still bill a call (needed for reverse/exit). Spend-cap while in a position
+  suppresses further LLM exits; exchange/paper stops remain the backstop.
+
+## MED-5 — No soft daily LLM spend cap
+
+- **Severity:** Medium
+- **Affected:** `hlbot/config.py` (`llm_daily_spend_cap_usd`), `hlbot/llm.py`
+  (`spend_blocked`, day-rolled `day_est_usd`)
+- **Impact:** A 5m loop can spend ~$0.27/day of tokens on a $25 account (~37% of
+  the daily loss limit) with no automatic stop once instrumentation existed.
+- **Root cause:** Cost was logged (OPS-4) but never gated; `llm_price_*` alone
+  cannot refuse a call.
+- **Recommended remediation:** Add `llm_daily_spend_cap_usd` (0 disables). After
+  each billed call, roll UTC-day estimated spend; further evaluates return
+  `llm-spend-cap` without hitting the network. Engine also skips evaluate when
+  flat and the cap is already reached.
+- **Acceptance criteria:** After one call that exhausts a tiny cap, the next
+  candle returns `llm-spend-cap` with no second prompt
+  (`tests/test_llm.py::test_daily_spend_cap_blocks_further_calls`). Negative cap
+  rejected by config validation.
+- **Residual risk:** Cap uses configured reference prices, not provider invoices;
+  undercounted usage (timeouts, missing `usage`) can delay the trip.
+
+## MED-6 — Position-anchored prompt and decorative confidence floor
+
+- **Severity:** Medium
+- **Affected:** `hlbot/llm.py` (system/user prompt, cache key), `hlbot/engine.py`
+  (`_interpret_action`, `_sync_strategy`)
+- **Impact:** Prompting "holding long/short" made the model ratify the open
+  side; the "confidence below 0.6 means guessing" line plus measured 0.61–0.68
+  replies made `llm_min_confidence` decorative — the bot almost never stayed
+  flat by choice.
+- **Root cause:** User prompt included account state; system prompt anchored on
+  0.6 and "stop-loss protects / prefer conviction"; cache keyed by
+  `(candle_ts, position_side)` so a position change re-billed the same bar.
+- **Recommended remediation:** Position-blind prompt; define confidence as
+  estimated P(hit TP before stop); remove the 0.6 and stop-loss lines; cache by
+  candle timestamp alone; engine maps proposed side → enter/hold/reverse/exit.
+  Do not clear the cache on position sync.
+- **Acceptance criteria:** Prompt/system tests assert no "holding", no "0.6", no
+  "stop-loss", and the TP-before-stop definition
+  (`test_prompt_uses_configured_emas_and_neutral_instructions`). Cache does not
+  re-bill after a position_side change
+  (`test_cache_key_is_candle_timestamp_alone`). Action matrix covered by
+  `test_interpret_action_matrix`.
+- **Residual risk:** The numeric floor may still need a later empirical raise or
+  drop (MED-9 ladder); short-disabled still peeks at mirrored `position_side`
+  without putting it in the prompt.
+
+## MED-7 — Fee-only break-even math understated the required win rate
+
+- **Severity:** Medium (operational / documentation)
+- **Affected:** `docs/break-even.md`
+- **Impact:** Operators using the fee-only table would target **34.7%** win rate
+  at TP=2R when absolute-fee EV zero is **37.7%**, understating the hurdle by
+  4.4 points versus fee-free 33.3%.
+- **Root cause:** Table used `(1+f)/(1+TP+2f)` with `f=fee/R`, which double-counts
+  fee on the win side.
+- **Recommended remediation:** Publish `wr = (R + fee) / ((TP + 1)·R)` and the
+  corrected 1R/1.5R/2R/3R row; fix the "fee tax adds only 1.4 points" claim;
+  correct token share of the daily loss limit to 36.7% from measured $0.275/$0.75.
+- **Acceptance criteria:** Doc states 2R fee-only break-even as **37.7%** and
+  shows the absolute-fee formula (manual review of `docs/break-even.md`).
+- **Residual risk:** Token-inclusive tables still depend on measured tokens/call
+  and listed $/MTok; provider repricing moves the daily bill.
+
+## MED-8 — No cached offline LLM replay for validation
+
+- **Severity:** Medium
+- **Affected:** `hlbot/llm_replay.py`, `hlbot/cli.py` (`llm-replay`),
+  `tools/llm_experiment_ladder.py`, reply disk cache on `LlmStrategy`
+- **Impact:** Edge and prompt changes could only be judged on live/paper loops
+  that spend tokens every candle; reruns were not free; walk-forward OOS was
+  absent.
+- **Root cause:** `Backtester` accepted an injected strategy, but there was no
+  disk-cached LLM path, fee+token net equity, multi-window split, or ladder.
+- **Recommended remediation:** Persist raw replies by `candle_ts`; wrap
+  Backtester windows; deduct fees (paper book) and estimated token cost; add
+  non-overlapping windows + expanding-train walk-forward; CLI `hlbot llm-replay`
+  and ladder script with `--max-candles` / `--steps` cost bounds.
+- **Acceptance criteria:** Second identical replay reports `live_calls == 0` and
+  positive `cache_hits` (`tests/test_llm_replay.py::test_replay_uses_disk_cache_on_rerun`).
+  Split/walk-forward helpers covered in the same file.
+- **Residual risk:** First pass still spends; cache is local and model/prompt
+  specific; empirical floor helper needs joined win labels to keep a floor.
+
+## MED-9 — Reasoning traces and stale reference prices
+
+- **Severity:** Medium
+- **Affected:** configs (`llm_extra_body`, `llm_price_*`), `docs/break-even.md`,
+  example paper templates
+- **Impact:** Reasoning billed as output tokens (~16× daily cost vs reasoning-off
+  on measured models). Config prices that understate `/v1/models` make
+  `llm_log.jsonl` `est_usd` fiction and delay MED-5's cap.
+- **Root cause:** No default `reasoning.enabled=false` in operator templates;
+  prices copied from guesses or stale list rows.
+- **Recommended remediation:** Set `llm_extra_body = { reasoning = { enabled =
+  false } }` on paper/example/live templates; refresh `llm_price_*` from MartLLM
+  `/v1/models` `offers_now` (2026-12-17).
+- **Acceptance criteria:** Example configs assert reasoning-off and updated
+  prices (`tests/test_cli.py` paper 5m/1h template tests). Client merge covered
+  by existing `test_extra_body_*`.
+- **Residual risk:** Provider may ignore `reasoning` for some models; Venice
+  host pricing still proxied via MartLLM list rows when Venice returns empty
+  pricing.
+
+## Validation results (LLM bleed batch)
+
+```sh
+.venv/bin/python -m pytest \
+  tests/test_llm.py tests/test_llm_replay.py tests/test_engine.py \
+  tests/test_paper_gates.py tests/test_regime_gates.py \
+  tests/test_backtest.py tests/test_cli.py tests/test_config.py
+.venv/bin/python -m pytest
+```
+
+| Finding | Verification | Result |
+|---|---|---|
+| MED-4 | `test_skips_strategy_when_flat_and_entries_blocked` | **pass** |
+| MED-5 | `test_daily_spend_cap_blocks_further_calls` | **pass** |
+| MED-6 | prompt + cache-key tests | **pass** |
+| MED-7 | `docs/break-even.md` 37.7% formula | **pass** (doc review) |
+| MED-8 | `test_replay_uses_disk_cache_on_rerun` | **pass** |
+| MED-9 | paper template CLI tests | **pass** |
+
+- Targeted modules above: **pass** (0 failed).
+- Full suite: **296 passed / 0 failed / 0 skipped / 0 blocked**.
+- Bounded offline ladder artifacts under `data/llm-experiment-ladder/` (gitignored):
+  deepseek reasoning-off often **0 trades** after the unanchored prompt (confidence
+  band ~0.48–0.58, all below 0.6); heretic/venice 1h showed sparse activity.
+
+## Outstanding work (this batch)
+
+- Longer cached ladder across 5m/15m/1h with joined confidence→outcome labels
+  before changing `llm_min_confidence` or other strategy parameters.
+- Empirical floor keep/drop once `hlbot review` joins are fed into
+  `empirical_confidence_floor` with real `won` flags (placeholder run correctly
+  said not-predictive).
+- Live account still showed a stale open position in `status.json` after halt;
+  confirm exchange-side stops while the loop is down.
+- `tools/geometry_sweep.py` is a free EMA geometry probe — not an LLM edge claim.
+- Prior OPS-8 testnet pass and heartbeat exit-78 remain open.
