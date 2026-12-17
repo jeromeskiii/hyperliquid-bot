@@ -19,6 +19,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .config import Config
 from .indicators import atr, ema
@@ -41,18 +42,37 @@ class LlmError(RuntimeError):
     pass
 
 
+def venice_host(base_url: str) -> bool:
+    """True when the endpoint is Venice and needs its extra request fields."""
+    return (urlparse(base_url).hostname or "").lower() == "api.venice.ai"
+
+
 class LlmClient:
     """Minimal OpenAI-compatible chat client. Swappable in tests."""
 
     def __init__(self, base_url: str, model: str, api_key: str,
                  temperature: float = 0.2, timeout_s: float = 30.0,
-                 json_mode: bool = True) -> None:
+                 json_mode: bool = True, retries: int = 2,
+                 retry_backoff_s: float = 1.0,
+                 retry_max_backoff_s: float = 8.0,
+                 extra_body: dict[str, Any] | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.temperature = temperature
         self.timeout_s = timeout_s
         self.json_mode = json_mode
+        # A transient endpoint failure must not silently cost a candle. 47% of
+        # the 2026-12-16 run's calls failed on the first try and the loop just
+        # logged an error, so it traded blind for 85 minutes. Retries are cheap:
+        # a failed call bills no tokens.
+        self.retries = max(0, retries)
+        self.retry_backoff_s = retry_backoff_s
+        self.retry_max_backoff_s = retry_max_backoff_s
+        # Model-specific request fields (e.g. {"reasoning": {"enabled": False}})
+        # merged into every body. Reasoning traces are billed as output tokens
+        # and were ~75% of the cost of the configured model.
+        self.extra_body = dict(extra_body or {})
         # Token usage of the most recent call so the strategy can bill it.
         # {"prompt_tokens": int, "completion_tokens": int}, or None when the
         # endpoint never answered.
@@ -61,34 +81,53 @@ class LlmClient:
     def complete(self, user_prompt: str) -> str:
         import httpx
         self.last_usage = None
-        try:
-            resp = httpx.post(
-                f"{self.base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json={
-                    "model": self.model,
-                    "temperature": self.temperature,
-                    **({"response_format": {"type": "json_object"}} if self.json_mode else {}),
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
-                timeout=self.timeout_s,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            usage = data.get("usage") or {}
+        body: dict[str, Any] = {
+            "model": self.model,
+            "temperature": self.temperature,
+            **({"response_format": {"type": "json_object"}} if self.json_mode else {}),
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if venice_host(self.base_url):
+            # Venice injects its own system prompt and may browse or think.
+            # Either one breaks the strict JSON side contract.
+            body["venice_parameters"] = {
+                "include_venice_system_prompt": False,
+                "enable_web_search": "off",
+                "disable_thinking": True,
+                "strip_thinking_response": True,
+            }
+        body.update(self.extra_body)
+        last: Exception | None = None
+        for attempt in range(self.retries + 1):
+            if attempt:
+                delay = min(self.retry_backoff_s * (2 ** (attempt - 1)),
+                            self.retry_max_backoff_s)
+                time.sleep(delay)
             try:
-                self.last_usage = {
-                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                    "completion_tokens": int(usage.get("completion_tokens") or 0),
-                }
-            except (TypeError, ValueError):
-                self.last_usage = None
-            return data["choices"][0]["message"]["content"]
-        except Exception as error:  # httpx errors, bad JSON, missing key
-            raise LlmError(f"llm request failed: {error}") from error
+                resp = httpx.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json=body,
+                    timeout=self.timeout_s,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                usage = data.get("usage") or {}
+                try:
+                    self.last_usage = {
+                        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                        "completion_tokens": int(usage.get("completion_tokens") or 0),
+                    }
+                except (TypeError, ValueError):
+                    self.last_usage = None
+                return data["choices"][0]["message"]["content"]
+            except Exception as error:  # httpx errors, bad JSON, missing key
+                last = error
+        raise LlmError(
+            f"llm request failed after {self.retries + 1} attempts: {last}") from last
 
 
 def parse_decision(text: str) -> tuple[Side | None, float, str]:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 INTERVALS = {
@@ -66,9 +66,17 @@ class Config:
     llm_temperature: float = 0.2
     llm_json_mode: bool = False   # response_format json_object; off for models that reject it
     llm_min_confidence: float = 0.6
+    # Retries for a failed call. A failure bills no tokens, so retrying is free;
+    # not retrying costs a candle of signal. Set 0 to keep the old one-shot path.
+    llm_retries: int = 2
+    # Model-specific request fields merged into every body, e.g.
+    # llm_extra_body = {reasoning = {enabled = false}} to stop paying for
+    # reasoning traces as output tokens.
+    llm_extra_body: dict = field(default_factory=dict)
     # Reference prices for the per-call cost estimate in llm_log.jsonl,
     # USD per million tokens. The gateway reprices, so these are an
     # accounting aid, not a bill; 0 logs tokens with a zero estimate.
+    # Read them off GET /v1/models pricing so the estimate is not fiction.
     llm_price_in_usd_per_mtok: float = 0.0
     llm_price_out_usd_per_mtok: float = 0.0
 
@@ -120,6 +128,8 @@ def validate(cfg: Config) -> Config:
     _check(cfg.strategy in STRATEGIES, f"strategy must be one of {sorted(STRATEGIES)}")
     _check(0.0 <= cfg.llm_temperature <= 2.0, "llm_temperature must be in [0, 2]")
     _check(0.0 < cfg.llm_min_confidence <= 1.0, "llm_min_confidence must be in (0, 1]")
+    _check(cfg.llm_retries >= 0, "llm_retries must be >= 0")
+    _check(isinstance(cfg.llm_extra_body, dict), "llm_extra_body must be a TOML table")
     _check(cfg.llm_price_in_usd_per_mtok >= 0, "llm_price_in_usd_per_mtok must be >= 0")
     _check(cfg.llm_price_out_usd_per_mtok >= 0, "llm_price_out_usd_per_mtok must be >= 0")
     if cfg.strategy == "llm":

@@ -42,6 +42,9 @@ alert_webhook = ""           # POST {"text": ...} on guard trips; HL_ALERT_WEBHO
 llm_base_url = "https://api.martllm.com/v1"   # any OpenAI-compatible endpoint
 llm_model = "deepseek/deepseek-v4.1-flash-uncensored"
 llm_api_key_env = "MARTLLM_API_KEY"
+# Venice instead: base https://api.venice.ai/api/v1, model venice-uncensored-1-2,
+# key env VENICE_API_KEY (or ~/.venice/key). The client disables Venice's own
+# system prompt, web search, and thinking traces on that host.
 llm_temperature = 0.2
 llm_json_mode = false          # set true for models that support response_format
 llm_min_confidence = 0.6     # below this, the model's proposal is ignored

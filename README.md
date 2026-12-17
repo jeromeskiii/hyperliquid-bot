@@ -37,8 +37,24 @@ timeout, malformed reply or confidence below `llm_min_confidence` is a no-trade.
 Requests are cached per closed candle, so cost is bounded by bar count.
 
 Default endpoint is MartLLM (`deepseek/deepseek-v4.1-flash-uncensored`, an
-uncensored DeepSeek); any OpenAI-compatible
-`/chat/completions` endpoint works via `llm_base_url`/`llm_model`. Paper-test
+uncensored DeepSeek). Venice is the other wired host: set
+`llm_base_url = "https://api.venice.ai/api/v1"`,
+`llm_model = "venice-uncensored-1-2"`, and
+`llm_api_key_env = "VENICE_API_KEY"` (the live launch helper also reads
+`~/.venice/key`). On that host the client turns off Venice's injected system
+prompt, web search, and thinking traces so the reply stays the JSON contract.
+Any other OpenAI-compatible `/chat/completions` endpoint works via
+`llm_base_url`/`llm_model`. Failed calls retry twice with backoff (a failed
+call bills no tokens). `llm_extra_body` merges model-specific fields into every
+request — set `{ reasoning = { enabled = false } }` to stop paying for reasoning
+traces as output tokens, which are ~75% of the bill on the default model.
+
+Read [`docs/break-even.md`](docs/break-even.md) before running LLM mode at small
+equity. At $25 the token burn is ~1.1R/day, which is 8x a round-trip fee, and
+`llm_min_confidence` never fires because the model's confidence sits in a
+narrow band above it.
+
+Paper-test
 the LLM mode before live: model signals are slower and less deterministic than
 the cross. `hlbot backtest` supports `strategy = "ema"` only and rejects LLM
 mode rather than silently testing a different strategy. The Python `Backtester`
