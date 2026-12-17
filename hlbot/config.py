@@ -66,11 +66,14 @@ class Config:
     llm_temperature: float = 0.2
     llm_json_mode: bool = False   # response_format json_object; off for models that reject it
     llm_min_confidence: float = 0.6
-    # Retries for a failed call. A failure bills no tokens, so retrying is free;
-    # not retrying costs a candle of signal. Set 0 to keep the old one-shot path.
+    # Retries for failures that are safe to repeat: connection errors before
+    # a response, and HTTP 429/5xx. Timeouts are not retried (the call may
+    # already have been billed). A stale certifi path is not retried either;
+    # that path is fixed for the life of the process. Set 0 to disable retries.
     llm_retries: int = 2
-    # Model-specific request fields merged into every body, e.g.
-    # llm_extra_body = {reasoning = {enabled = false}} to stop paying for
+    # Model-specific fields merged into every request. Core fields (model,
+    # messages, temperature) win, so this cannot replace the prompt.
+    # llm_extra_body = {reasoning = {enabled = false}} stops paying for
     # reasoning traces as output tokens.
     llm_extra_body: dict = field(default_factory=dict)
     # Reference prices for the per-call cost estimate in llm_log.jsonl,

@@ -226,13 +226,19 @@ def test_martllm_request_has_no_venice_parameters(monkeypatch):
 
 
 # -- retry -----------------------------------------------------------------
-# 47% of the calls in the 2026-12-16 run failed on the first attempt and the
-# loop traded blind for 85 minutes. A failed call bills no tokens, so a retry
-# is free; not retrying costs the candle.
+# Retry only failures that are safe to repeat: connection errors before a
+# response, and HTTP 429/5xx. Timeouts may already have been billed. A
+# missing certifi bundle is not transient: the CA path is fixed when the
+# process imports certifi, so every attempt opens the same missing file.
+# Only a process restart resolves a moved checkout.
 
-def _flaky_post(monkeypatch, failures):
-    """httpx.post that raises `failures` times then succeeds."""
+def _flaky_post(monkeypatch, failures, error=None):
+    """httpx.post that raises `error` `failures` times, then succeeds."""
+    import httpx
+
     state = {"calls": 0}
+    if error is None:
+        error = httpx.ConnectError("connection refused")
 
     class Resp:
         def raise_for_status(self):
@@ -245,8 +251,32 @@ def _flaky_post(monkeypatch, failures):
     def fake_post(url, headers, json, timeout):
         state["calls"] += 1
         if state["calls"] <= failures:
-            raise OSError(2, "No such file or directory")
+            raise error
         return Resp()
+
+    monkeypatch.setattr("httpx.post", fake_post)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    return state
+
+
+def _status_post(monkeypatch, codes):
+    """httpx.post that returns real responses with the given status codes."""
+    import httpx
+
+    state = {"calls": 0}
+
+    def fake_post(url, headers, json, timeout):
+        state["calls"] += 1
+        code = codes[min(state["calls"] - 1, len(codes) - 1)]
+        request = httpx.Request("POST", url)
+        if code == 200:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"side": "none"}'}}],
+                      "usage": {"prompt_tokens": 3, "completion_tokens": 2}},
+                request=request,
+            )
+        return httpx.Response(code, request=request)
 
     monkeypatch.setattr("httpx.post", fake_post)
     monkeypatch.setattr("time.sleep", lambda _s: None)
@@ -287,8 +317,65 @@ def test_retry_error_is_the_last_one(monkeypatch):
 
     _flaky_post(monkeypatch, failures=99)
     client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=1)
-    with pytest.raises(LlmError, match="No such file or directory"):
+    with pytest.raises(LlmError, match="connection refused"):
         client.complete("decide")
+
+
+def test_missing_certifi_bundle_is_not_retried(monkeypatch):
+    from hlbot.llm import LlmClient
+
+    state = _flaky_post(monkeypatch, failures=99,
+                        error=FileNotFoundError(2, "No such file or directory"))
+    client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=2)
+    with pytest.raises(LlmError, match="not retried"):
+        client.complete("decide")
+    assert state["calls"] == 1
+
+
+@pytest.mark.parametrize("code", [400, 401, 404])
+def test_client_error_is_not_retried(monkeypatch, code):
+    from hlbot.llm import LlmClient
+
+    state = _status_post(monkeypatch, [code, 200])
+    client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=2)
+    with pytest.raises(LlmError, match=f"rejected {code}"):
+        client.complete("decide")
+    assert state["calls"] == 1
+
+
+@pytest.mark.parametrize("code", [429, 500, 503])
+def test_rate_limit_and_server_error_are_retried(monkeypatch, code):
+    from hlbot.llm import LlmClient
+
+    state = _status_post(monkeypatch, [code, 200])
+    client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=2)
+    assert client.complete("decide") == '{"side": "none"}'
+    assert state["calls"] == 2
+
+
+@pytest.mark.parametrize("exc_type", ["ReadTimeout", "ConnectTimeout"])
+def test_timeout_is_not_retried(monkeypatch, exc_type):
+    import httpx
+
+    from hlbot.llm import LlmClient
+
+    state = _flaky_post(monkeypatch, failures=99, error=getattr(httpx, exc_type)("timed out"))
+    client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=2)
+    with pytest.raises(LlmError, match="not retried"):
+        client.complete("decide")
+    assert state["calls"] == 1
+
+
+def test_read_error_after_connect_is_not_retried(monkeypatch):
+    import httpx
+
+    from hlbot.llm import LlmClient
+
+    state = _flaky_post(monkeypatch, failures=99, error=httpx.ReadError("reset"))
+    client = LlmClient("https://api.martllm.com/v1", "m", "k", retries=2)
+    with pytest.raises(LlmError, match="not retried"):
+        client.complete("decide")
+    assert state["calls"] == 1
 
 
 def test_extra_body_is_merged_into_every_request(monkeypatch):
@@ -303,14 +390,21 @@ def test_extra_body_is_merged_into_every_request(monkeypatch):
 
 
 def test_extra_body_does_not_clobber_core_fields(monkeypatch):
-    from hlbot.llm import LlmClient
+    from hlbot.llm import LlmClient, SYSTEM_PROMPT
 
     captured = _capture_post(monkeypatch)
     LlmClient("https://api.martllm.com/v1", "m", "k",
-              extra_body={"messages": [{"role": "user", "content": "wrong"}]}).complete("decide")
-    # Merged last, so a stray key wins; the engine still sends its own messages
-    # unless the caller deliberately overrides. Documented, not silent.
-    assert captured["json"]["messages"] == [{"role": "user", "content": "wrong"}]
+              extra_body={"messages": [{"role": "user", "content": "wrong"}],
+                          "model": "replaced",
+                          "temperature": 9,
+                          "reasoning": {"enabled": True}}).complete("decide")
+    assert captured["json"]["messages"] == [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "decide"},
+    ]
+    assert captured["json"]["model"] == "m"
+    assert captured["json"]["temperature"] == 0.2
+    assert captured["json"]["reasoning"] == {"enabled": True}
 
 
 def test_config_rejects_negative_retries():

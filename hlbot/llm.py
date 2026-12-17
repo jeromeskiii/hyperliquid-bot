@@ -62,16 +62,20 @@ class LlmClient:
         self.temperature = temperature
         self.timeout_s = timeout_s
         self.json_mode = json_mode
-        # A transient endpoint failure must not silently cost a candle. 47% of
-        # the 2026-12-16 run's calls failed on the first try and the loop just
-        # logged an error, so it traded blind for 85 minutes. Retries are cheap:
-        # a failed call bills no tokens.
+        # Retry only failures that are safe to repeat: a connection error
+        # before any response, or HTTP 429/5xx. Timeouts are not retried,
+        # because the request may already have been billed. A missing certifi
+        # bundle is not retried either. certifi's CA path is fixed when this
+        # process imports it (`where()` then caches that path), so the same
+        # missing file fails every attempt. Only a process restart resolves
+        # a checkout that moved underneath a running process.
         self.retries = max(0, retries)
         self.retry_backoff_s = retry_backoff_s
         self.retry_max_backoff_s = retry_max_backoff_s
-        # Model-specific request fields (e.g. {"reasoning": {"enabled": False}})
-        # merged into every body. Reasoning traces are billed as output tokens
-        # and were ~75% of the cost of the configured model.
+        # Model-specific request fields (e.g. {"reasoning": {"enabled": False}}).
+        # Merged under the core body so a stray messages key cannot replace
+        # the prompt. Reasoning traces are billed as output tokens and were
+        # ~75% of the cost of the configured model.
         self.extra_body = dict(extra_body or {})
         # Token usage of the most recent call so the strategy can bill it.
         # {"prompt_tokens": int, "completion_tokens": int}, or None when the
@@ -99,9 +103,12 @@ class LlmClient:
                 "disable_thinking": True,
                 "strip_thinking_response": True,
             }
-        body.update(self.extra_body)
+        # Core fields win. extra_body may add model-specific keys such as
+        # reasoning; it must not replace model, messages, or temperature.
+        body = {**self.extra_body, **body}
         last: Exception | None = None
-        for attempt in range(self.retries + 1):
+        attempts = self.retries + 1
+        for attempt in range(attempts):
             if attempt:
                 delay = min(self.retry_backoff_s * (2 ** (attempt - 1)),
                             self.retry_max_backoff_s)
@@ -124,10 +131,39 @@ class LlmClient:
                 except (TypeError, ValueError):
                     self.last_usage = None
                 return data["choices"][0]["message"]["content"]
-            except Exception as error:  # httpx errors, bad JSON, missing key
+            except httpx.TimeoutException as error:
+                raise LlmError(
+                    "llm request timed out (not retried; the call may already "
+                    f"be billed): {error}") from error
+            except httpx.HTTPStatusError as error:
+                code = error.response.status_code
+                if code == 429 or code >= 500:
+                    last = error
+                    continue
+                raise LlmError(
+                    f"llm request rejected {code} (not retried): {error}") from error
+            except httpx.ConnectError as error:
                 last = error
+            except httpx.HTTPError as error:
+                # Read/write/protocol errors: the request may already have
+                # reached the server, so repeating it is not free.
+                raise LlmError(
+                    f"llm request failed (not retried): {error}") from error
+            except FileNotFoundError as error:
+                # ssl.create_default_context raises this when certifi's cached
+                # CA path is gone. Another attempt in this process opens the
+                # same path. Restart the process; do not retry.
+                raise LlmError(
+                    "llm request failed before a response (not retried). "
+                    "certifi's CA path is fixed when this process imports it, "
+                    "so a missing bundle fails the same way on every attempt; "
+                    f"only a process restart resolves a moved checkout: {error}"
+                ) from error
+            except (KeyError, IndexError, TypeError, ValueError) as error:
+                raise LlmError(
+                    f"llm response unusable (not retried): {error}") from error
         raise LlmError(
-            f"llm request failed after {self.retries + 1} attempts: {last}") from last
+            f"llm request failed after {attempts} attempts: {last}") from last
 
 
 def parse_decision(text: str) -> tuple[Side | None, float, str]:

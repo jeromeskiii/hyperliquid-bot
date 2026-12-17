@@ -108,12 +108,14 @@ It ratchets toward whatever it already is.
   `/Users/ohmskiii/Builds/hlbot`, which no longer exists; both were exiting
   `78 (EX_CONFIG)` and never running. Repointed to this checkout, backed up
   first, paper job reloaded and confirmed running.
-- **No retries on the LLM call.** 17 of 36 calls (47%) failed with
+- **LLM calls died with ENOENT.** 17 of 36 calls (47%) failed with
   `[Errno 2] No such file or directory` and the loop traded blind for 85
-  minutes. Root cause: httpx re-resolves `certifi`'s CA bundle path per
-  connection, so when the checkout directory moved under a running process,
-  every later TLS handshake died with ENOENT. Reproduced exactly. Now retries 2x
-  with backoff; a failed call bills no tokens, so retrying is free.
+  minutes. Root cause: certifi's CA path is fixed when the process imports
+  it. The checkout moved under the running process, so every later TLS
+  handshake opened the same missing file. A retry loop does not fix that;
+  only a process restart does. Retries cover connection errors before a
+  response and HTTP 429/5xx. Timeouts are not retried, because a timeout
+  may already have been billed.
 - **Config prices were fiction.** `config.toml` said 0.20/0.90 against a listed
   0.243/0.974 (22% low on input); the paper config said 0.204/0.817. Corrected
   to the endpoint's listed prices so `llm_log.jsonl` est_usd means something.

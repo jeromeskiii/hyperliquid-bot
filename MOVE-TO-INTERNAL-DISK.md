@@ -15,12 +15,14 @@ and both failures look like unrelated bugs:
    path. After a move the jobs exit `78 (EX_CONFIG)` and the bot simply never
    runs again. Nothing alerts on this; the heartbeat job is the only thing that
    would notice, and it was not loaded.
-2. **httpx re-resolves the CA bundle per connection.** `certifi.where()` is an
-   absolute path inside `.venv`. A process that is already running when the tree
-   moves keeps working until its next TLS handshake, which then dies with
-   `[Errno 2] No such file or directory` — permanently, for every later call.
-   This is exactly the 17 blind candles in `data/paper-sol-llm-5m/llm_log.jsonl`
-   on 2026-12-16. It is *not* a network fault and it is not the model.
+2. **certifi's CA path is fixed when the process imports it.** `where()`
+   caches that path for the life of the process. A process that is already
+   running when the tree moves keeps working until its next TLS handshake,
+   which then dies with `[Errno 2] No such file or directory` — and every
+   later call, including a retry, opens the same missing file. Only a
+   process restart imports certifi from the new location. This is exactly
+   the 17 blind candles in `data/paper-sol-llm-5m/llm_log.jsonl` on
+   2026-12-16. It is *not* a network fault and it is not the model.
 
 ## After any move
 
