@@ -11,9 +11,10 @@ from dataclasses import asdict, dataclass
 
 from .broker import PaperBroker
 from .config import Config
+from .indicators import atr
 from .models import AccountState, Candle, ExitReason, Side, Signal
-from .risk import Guard, size_position
-from .strategy import EmaAtrStrategy
+from .risk import Guard, size_position, utc_day
+from .strategy import EmaAtrStrategy, paper_entry_gate, paper_regime_block
 
 
 MINUTES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120,
@@ -53,7 +54,12 @@ def _r_multiple(fill, stop_distance: float) -> float:
 
 class Backtester:
     def __init__(self, cfg: Config, sz_decimals: int, funding_bps_hour: float = 0.0,
-                 strategy: object | None = None) -> None:
+                 strategy: object | None = None, trailing_atr: float | None = None) -> None:
+        # An explicit argument wins; otherwise the config decides.
+        trailing_atr = cfg.paper_trailing_atr if trailing_atr is None else trailing_atr
+        if not math.isfinite(trailing_atr) or trailing_atr < 0:
+            raise ValueError("trailing_atr must be finite and non-negative")
+        self.trailing_atr = trailing_atr
         self.cfg = cfg
         self.sz_decimals = sz_decimals
         self.funding_bps_hour = funding_bps_hour
@@ -75,6 +81,10 @@ class Backtester:
         max_streak = 0
         start = candles[0].close
         pending: Signal | None = None
+        entries_by_day: dict[str, int] = {}
+        limit = self.cfg.daily_new_entry_limit
+        initial_stop_distance = 0.0
+        atr_values = atr(candles, self.cfg.atr_period) if self.trailing_atr else []
 
         # A signal on the close of bar j is executed at the open of bar j+1.
         # Intrabar stops are checked after that execution, so nothing reads a
@@ -88,17 +98,20 @@ class Backtester:
                 side = pending.side
                 assert side is not None
                 if state.position is not None and side is not state.position.side:
-                    stop_distance = abs(state.position.entry - state.position.stop)
                     fill = broker.close(candle.ts, candle.open, ExitReason.SIGNAL.value)
-                    r_multiples.append(_r_multiple(fill, stop_distance))
+                    r_multiples.append(_r_multiple(fill, initial_stop_distance))
                     self.guard.record_close(state, fill.pnl, candle.ts)
-                elif state.position is None and not blocked and state.equity > 0:
+                elif (state.position is None and not blocked and state.equity > 0
+                      and not (limit and entries_by_day.get(utc_day(candle.ts), 0) >= limit)):
                     sizing = size_position(self.cfg, state.equity, side, candle.open,
                                            pending.atr, self.sz_decimals)
                     if sizing:
                         fill = broker.open(side, sizing.size, candle.ts, candle.open)
+                        day = utc_day(candle.ts)
+                        entries_by_day[day] = entries_by_day.get(day, 0) + 1
                         assert state.position is not None
                         distance = pending.atr * self.cfg.stop_atr
+                        initial_stop_distance = distance
                         state.position.stop = fill.price - distance if side is Side.LONG else fill.price + distance
                         if self.cfg.take_profit_r > 0:
                             state.position.take_profit = (
@@ -107,28 +120,50 @@ class Backtester:
                 pending = None
 
             if state.position is not None:
-                stop_distance = abs(state.position.entry - state.position.stop)
                 fill = broker.check_candle(candle, self.funding)
                 if fill:
-                    r_multiples.append(_r_multiple(fill, stop_distance))
+                    r_multiples.append(_r_multiple(fill, initial_stop_distance))
                     self.guard.record_close(state, fill.pnl, candle.ts)
                     max_streak = max(max_streak, state.consecutive_losses)
                     if state.halted_reason is None and state.equity <= 0:
                         state.halted_reason = "equity-exhausted"
+                elif self.trailing_atr and atr_values[j] is not None:
+                    # Use the closed bar only after its existing stop was checked;
+                    # the tightened stop becomes effective on the next bar.
+                    pos = state.position
+                    distance = self.trailing_atr * atr_values[j]
+                    if pos.side is Side.LONG:
+                        pos.stop = max(pos.stop, candle.close - distance)
+                    else:
+                        pos.stop = min(pos.stop, candle.close + distance)
 
             if state.equity <= 0 and state.halted_reason is None:
                 state.halted_reason = "equity-exhausted"
 
-            signal = self.strategy.evaluate(candles[: j + 1])
+            history = candles[: j + 1]
+            # Flat bars the entry gates would reject never reach the strategy,
+            # so an LLM replay is not billed for them (same order as the engine).
+            if (state.position is None and (
+                    paper_regime_block(self.cfg, history)
+                    or (limit and entries_by_day.get(utc_day(candle.ts), 0) >= limit))):
+                signal = Signal(None, "gated", 0.0)
+            else:
+                signal = self.strategy.evaluate(history)
+                if (signal.side is not None and state.position is None
+                        and paper_entry_gate(self.cfg, history, signal.side)):
+                    signal = Signal(None, "gated", signal.atr)
             pending = signal if signal.side is not None else None
 
             equity_curve.append(broker.equity(candle.close))
 
         if state.position is not None:
             last = candles[-1]
-            stop_distance = abs(state.position.entry - state.position.stop)
-            fill = broker.close(last.ts, last.close, ExitReason.MANUAL.value)
-            r_multiples.append(_r_multiple(fill, stop_distance))
+            # The last closed bar can still hit the previously active stop or TP.
+            # Keep the historical nontrailing final-bar behavior unchanged.
+            fill = broker.check_candle(last, self.funding) if self.trailing_atr else None
+            if fill is None:
+                fill = broker.close(last.ts, last.close, ExitReason.MANUAL.value)
+            r_multiples.append(_r_multiple(fill, initial_stop_distance))
             self.guard.record_close(state, fill.pnl, last.ts)
             max_streak = max(max_streak, state.consecutive_losses)
             equity_curve[-1] = state.equity

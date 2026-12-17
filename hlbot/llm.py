@@ -1,14 +1,18 @@
 """LLM-driven signal generation for the guarded engine.
 
 The model is a proposer, never an executor. On each closed candle it sees the
-recent market summary and the account state, and must answer with strict JSON:
+recent market summary only (no held-position context), and must answer with
+strict JSON:
 ``{"side": "long"|"short"|"none", "confidence": 0..1, "thesis": "..."}``.
-Anything unparseable, low-confidence, or timed out is a no-trade, because a
-silent failure must never become an accidental position. Sizing, stops and the
-day/cooldown guards remain the risk module's job; this file only decides the
-side.
+Confidence is the model's estimated probability that price hits the configured
+take-profit before the stop. Anything unparseable, low-confidence, or timed out
+is a no-trade, because a silent failure must never become an accidental
+position. Sizing, stops, enter/hold/reverse/exit interpretation, and the
+day/cooldown guards remain the engine and risk module's job; this file only
+proposes a side.
 
-Requests are cached per candle so a poll loop cannot double-spend tokens.
+Requests are cached per candle timestamp so a poll loop cannot double-spend
+tokens, and so a position change cannot re-bill the same bar.
 """
 
 from __future__ import annotations
@@ -22,8 +26,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .config import Config
-from .indicators import atr, ema
+from .indicators import atr, ema, htf_trend
 from .models import Candle, Side, Signal
+from .risk import utc_day
 
 MARTLLM_BASE_URL = "https://api.martllm.com/v1"
 
@@ -32,9 +37,9 @@ SYSTEM_PROMPT = (
     "You do not place orders; you only propose a side for the next decision. "
     "Respond with strict JSON only, no prose, in the shape "
     '{"side": "long"|"short"|"none", "confidence": <float 0..1>, "thesis": "<one sentence>"}. '
-    "Rules: trade only when the evidence supports an edge; 'none' is the correct "
-    "answer most of the time; confidence below 0.6 means you are guessing. "
-    "An existing stop-loss protects the position, so prefer conviction over speed."
+    "Assess the evidence objectively and choose long, short, or none. "
+    "confidence is your estimated probability that price hits the take-profit "
+    "target before the stop if that side were entered now."
 )
 
 
@@ -187,7 +192,8 @@ def parse_decision(text: str) -> tuple[Side | None, float, str]:
     return side, confidence, thesis
 
 
-def market_summary(candles: Sequence[Candle], atr_period: int = 14) -> tuple[str, float]:
+def market_summary(candles: Sequence[Candle], atr_period: int = 14,
+                   ema_fast: int = 5, ema_slow: int = 13) -> tuple[str, float]:
     """Compact OHLCV description plus the current ATR, for the prompt."""
     window = candles[-30:]
     lines = [f"{c.ts},{c.open:.6g},{c.high:.6g},{c.low:.6g},{c.close:.6g},{c.volume:.6g}"
@@ -195,25 +201,33 @@ def market_summary(candles: Sequence[Candle], atr_period: int = 14) -> tuple[str
     atrs = atr(candles, atr_period)
     current_atr = next((a for a in reversed(atrs) if a is not None), 0.0)
     closes = [c.close for c in candles]
-    fast = ema(closes, 5)[-1]
-    slow = ema(closes, 13)[-1]
+    fast = ema(closes, ema_fast)[-1]
+    slow = ema(closes, ema_slow)[-1]
     summary = (
         f"Interval: {len(candles)} candles supplied (showing last {len(window)} as "
         f"ts,open,high,low,close,volume).\n" + "\n".join(lines) +
-        f"\nEMA5={fast if fast is not None else 'n/a'} EMA13={slow if slow is not None else 'n/a'} "
+        f"\nEMA{ema_fast}={fast if fast is not None else 'n/a'} EMA{ema_slow}={slow if slow is not None else 'n/a'} "
         f"ATR{atr_period}={current_atr:.6g}"
     )
     return summary, current_atr
 
 
 class LlmStrategy:
-    """Same interface the engine expects: warmup() and evaluate(candles)."""
+    """Same interface the engine expects: warmup() and evaluate(candles).
+
+    Position-blind: the prompt never names a held side. The engine compares the
+    proposed side to the live position to decide enter / hold / reverse / exit.
+    """
 
     def __init__(self, cfg: Config, client: LlmClient,
                  position_side: Side | None = None) -> None:
         self.cfg = cfg
         self.client = client
-        self._cache: dict[tuple[int, str], Signal] = {}
+        # Candle timestamp alone. A position change must not re-bill the bar.
+        self._cache: dict[int, Signal] = {}
+        # Engine still mirrors the held side here so short-disabled can allow
+        # an opposite proposal to close a long without opening a short. It is
+        # never written into the prompt.
         self.position_side = position_side
         # The engine sets this so every decision (including holds and errors)
         # reaches the run log, not just entries.
@@ -224,40 +238,71 @@ class LlmStrategy:
         # outcomes. Cached candle re-evaluations cost nothing and are not
         # logged twice.
         self.cost_path: Path | None = None
-        self.cost = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "est_usd": 0.0}
+        # Optional disk cache of raw replies for offline replay (keyed by ts).
+        self.reply_cache_path: Path | None = None
+        self.cost = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                     "est_usd": 0.0, "day": "", "day_est_usd": 0.0}
 
     def warmup(self) -> int:
-        return max(32, self.cfg.atr_period + 1)
+        htf = self.cfg.paper_htf_multiple * (self.cfg.paper_htf_ema + 1)
+        return max(32, self.cfg.atr_period + 1, self.cfg.ema_slow,
+                   self.cfg.paper_swing_lookback + 1, htf)
+
+    def spend_blocked(self) -> bool:
+        """True when today's estimated LLM spend has hit the configured cap."""
+        cap = self.cfg.llm_daily_spend_cap_usd
+        return cap > 0 and self.cost["day_est_usd"] >= cap
 
     def _user_prompt(self, candles: Sequence[Candle]) -> str:
-        summary, _ = market_summary(candles, self.cfg.atr_period)
+        summary, _ = market_summary(candles, self.cfg.atr_period,
+                                    self.cfg.ema_fast, self.cfg.ema_slow)
         latest = candles[-1]
-        pos = ("flat" if self.position_side is None
-               else f"holding {self.position_side.value}")
+        lookback = self.cfg.paper_swing_lookback
+        if lookback and len(candles) > lookback:
+            prior = candles[-lookback - 1:-1]
+            summary += (f"\nPrior {lookback}-bar high={max(c.high for c in prior):.6g} "
+                        f"low={min(c.low for c in prior):.6g}")
+        if self.cfg.paper_htf_multiple:
+            htf = htf_trend(candles, self.cfg.paper_htf_multiple, self.cfg.paper_htf_ema)
+            if htf is not None:
+                close, line, change = htf
+                direction = "up" if change > 0 else "down" if change < 0 else "flat"
+                summary += (f"\nHigher-timeframe ({self.cfg.paper_htf_multiple}x bars) close={close:.6g} "
+                            f"EMA{self.cfg.paper_htf_ema}={line:.6g} "
+                            f"({'above' if close > line else 'below'}, slope {direction})")
+        tp = self.cfg.take_profit_r
+        stop = self.cfg.stop_atr
         return (f"Coin: {self.cfg.coin} on {self.cfg.interval} candles.\n"
-                f"Account state: {pos}, equity guard active, no new entries when "
-                f"day loss limit or loss streak has tripped.\n"
                 f"Market data:\n{summary}\n\n"
-                f"Decide the side for the next decision. Most recent close: "
-                f"{latest.close:.6g}.")
+                f"Configured stop distance: {stop} ATR; take-profit: {tp} R "
+                f"(R = stop distance). Most recent close: {latest.close:.6g}.\n"
+                f"Propose long, short, or none. confidence = P(hit TP before stop).")
 
     def evaluate(self, candles: Sequence[Candle]) -> Signal:
         """Return the signal for the most recent closed candle."""
         if len(candles) < self.warmup():
             return Signal(None, "warmup", 0.0)
         latest = candles[-1]
-        key = (latest.ts, self.position_side.value if self.position_side else "flat")
+        key = latest.ts
         if key in self._cache:
             return self._cache[key]
 
-        _, current_atr = market_summary(candles, self.cfg.atr_period)
+        _, current_atr = market_summary(candles, self.cfg.atr_period,
+                                        self.cfg.ema_fast, self.cfg.ema_slow)
+        if self.spend_blocked():
+            signal = Signal(None, "llm-spend-cap", current_atr)
+            self._cache[key] = signal
+            self._record(latest.ts, signal)
+            return signal
+
         try:
-            reply = self.client.complete(self._user_prompt(candles))
+            reply = self._complete(latest.ts, candles)
             side, confidence, thesis = parse_decision(reply)
             self._log_call(latest.ts, side.value if side else None, confidence, None)
         except LlmError as error:
             self._log_call(latest.ts, None, None, f"{error}")
             signal = Signal(None, f"llm-error: {error}", current_atr)
+            self._cache[key] = signal
             self._record(latest.ts, signal)
             return signal
 
@@ -271,6 +316,42 @@ class LlmStrategy:
         self._cache[key] = signal
         self._record(latest.ts, signal)
         return signal
+
+    def _complete(self, candle_ts: int, candles: Sequence[Candle]) -> str:
+        """Return a model reply, preferring an on-disk replay cache when set."""
+        cached = self._read_reply_cache(candle_ts)
+        if cached is not None:
+            self.client.last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+            return cached
+        reply = self.client.complete(self._user_prompt(candles))
+        self._write_reply_cache(candle_ts, reply)
+        return reply
+
+    def _read_reply_cache(self, candle_ts: int) -> str | None:
+        if not self.reply_cache_path or not self.reply_cache_path.is_file():
+            return None
+        try:
+            with open(self.reply_cache_path, encoding="utf-8") as handle:
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if int(row.get("candle_ts", -1)) == candle_ts and isinstance(row.get("reply"), str):
+                        return row["reply"]
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+        return None
+
+    def _write_reply_cache(self, candle_ts: int, reply: str) -> None:
+        if not self.reply_cache_path:
+            return
+        try:
+            self.reply_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.reply_cache_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"candle_ts": candle_ts, "reply": reply}) + "\n")
+        except OSError as exc:
+            if self.log:
+                self.log(f"warn: llm reply cache write failed: {exc}")
 
     def _record(self, candle_ts: int, signal: Signal) -> None:
         """Log every decision, so silence and a broken model are distinguishable."""
@@ -294,10 +375,15 @@ class LlmStrategy:
             pin = pout = 0
         est = (pin * self.cfg.llm_price_in_usd_per_mtok
                + pout * self.cfg.llm_price_out_usd_per_mtok) / 1_000_000.0
+        day = utc_day(candle_ts)
+        if self.cost["day"] != day:
+            self.cost["day"] = day
+            self.cost["day_est_usd"] = 0.0
         self.cost["calls"] += 1
         self.cost["prompt_tokens"] += pin
         self.cost["completion_tokens"] += pout
         self.cost["est_usd"] += est
+        self.cost["day_est_usd"] += est
         if not self.cost_path:
             return
         record = {"ts": int(time.time() * 1000), "candle_ts": candle_ts, "side": side,

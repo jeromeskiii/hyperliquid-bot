@@ -78,6 +78,137 @@ class RecordedStrategy:
         return self.signals.get(candles[-1].ts, Signal(None, "recorded", 0.0))
 
 
+def test_backtest_three_atr_trail_locks_in_gain_without_lookahead():
+    prices = [100.0] * 35 + list(map(float, range(101, 121))) + [115.0, 105.0, 100.0, 100.0]
+    candles = [Candle(i * 900_000, p, p + 0.1, p - 0.1, p) for i, p in enumerate(prices)]
+    signals = {candles[33].ts: Signal(Side.LONG, 'recorded', 10.0)}
+    options = cfg(atr_period=2, take_profit_r=0, slippage_bps=0, taker_fee_bps=0)
+    baseline = Backtester(options, 3, strategy=RecordedStrategy(signals)).run(candles)
+    trailed = Backtester(options, 3, strategy=RecordedStrategy(signals), trailing_atr=3.0).run(candles)
+    assert trailed.trades == 1
+    assert trailed.ending_equity > baseline.ending_equity
+
+
+@pytest.mark.parametrize('side', [Side.LONG, Side.SHORT])
+def test_trail_checks_existing_stop_before_updating(monkeypatch, side):
+    from hlbot.broker import PaperBroker
+    seen = []
+    original = PaperBroker.check_candle
+
+    def record(broker, candle, funding=None):
+        seen.append((candle.ts, broker.state.position.stop))
+        return original(broker, candle, funding)
+
+    monkeypatch.setattr(PaperBroker, 'check_candle', record)
+    candles = zigzag(45)
+    signals = {candles[33].ts: Signal(side, 'recorded', 10.0)}
+    options = cfg(atr_period=2, take_profit_r=0, slippage_bps=0)
+    Backtester(options, 3, strategy=RecordedStrategy(signals), trailing_atr=3).run(candles)
+    assert seen[0][0] == candles[34].ts
+    expected = candles[34].open + (-20 if side is Side.LONG else 20)
+    assert seen[0][1] == pytest.approx(expected)
+    assert seen[1][1] >= seen[0][1] if side is Side.LONG else seen[1][1] <= seen[0][1]
+
+
+@pytest.mark.parametrize('side', [Side.LONG, Side.SHORT])
+@pytest.mark.parametrize('gap', [False, True])
+def test_final_bar_respects_trailed_stop_and_gap(monkeypatch, side, gap):
+    from hlbot.broker import PaperBroker
+    fills = []
+    original = PaperBroker.close
+
+    def record(broker, ts, price, reason):
+        fill = original(broker, ts, price, reason)
+        fills.append(fill)
+        return fill
+
+    monkeypatch.setattr(PaperBroker, 'close', record)
+    monkeypatch.setattr('hlbot.backtest.atr', lambda candles, period: [2.0] * len(candles))
+    sign = side.sign
+    candles = [Candle(i * 900_000, 100, 100, 100, 100) for i in range(36)]
+    candles[34] = Candle(candles[34].ts, 100, 103 if sign == 1 else 101,
+                         99 if sign == 1 else 97, 100 + 2 * sign)
+    opening = 100 - sign if gap else 100 + sign
+    closing = 100 + 2 * sign
+    candles[35] = Candle(candles[35].ts, opening, max(opening, closing) + 1,
+                         min(opening, closing) - 1, closing)
+    signals = {candles[33].ts: Signal(side, 'recorded', 10.0)}
+    result = Backtester(cfg(take_profit_r=0, slippage_bps=0, taker_fee_bps=0), 3,
+                        strategy=RecordedStrategy(signals), trailing_atr=1).run(candles)
+    assert len(fills) == 1
+    assert fills[0].reason == 'stop'
+    assert fills[0].price == pytest.approx(opening if gap else 100)
+    assert result.avg_r == pytest.approx(-0.05 if gap else 0)
+
+
+def test_nontrailing_final_bar_keeps_legacy_manual_close():
+    candles = [Candle(i * 900_000, 100, 100, 100, 100) for i in range(36)]
+    candles[35] = Candle(candles[35].ts, 100, 101, 70, 100)
+    signals = {candles[33].ts: Signal(Side.LONG, 'recorded', 10.0)}
+    result = Backtester(cfg(take_profit_r=0, slippage_bps=0, taker_fee_bps=0), 3,
+                        strategy=RecordedStrategy(signals)).run(candles)
+    assert result.trades == 1
+    assert result.ending_equity == pytest.approx(10_000)
+    assert result.avg_r == 0
+
+
+@pytest.mark.parametrize('side', [Side.LONG, Side.SHORT])
+def test_final_bar_does_not_apply_its_own_trail(monkeypatch, side):
+    from hlbot.broker import PaperBroker
+    fills = []
+    original = PaperBroker.close
+
+    def record(broker, ts, price, reason):
+        fill = original(broker, ts, price, reason)
+        fills.append(fill)
+        return fill
+
+    monkeypatch.setattr(PaperBroker, 'close', record)
+    monkeypatch.setattr('hlbot.backtest.atr', lambda candles, period: [2.0] * len(candles))
+    sign = side.sign
+    candles = [Candle(i * 900_000, 100, 100, 100, 100) for i in range(36)]
+    candles[34] = Candle(candles[34].ts, 100, 103 if sign == 1 else 101,
+                         99 if sign == 1 else 97, 100 + 2 * sign)
+    candles[35] = Candle(candles[35].ts, 100 + sign, 105 if sign == 1 else 99.5,
+                         100.5 if sign == 1 else 95, 100 + 4 * sign)
+    signals = {candles[33].ts: Signal(side, 'recorded', 10.0)}
+    result = Backtester(cfg(take_profit_r=0, slippage_bps=0, taker_fee_bps=0), 3,
+                        strategy=RecordedStrategy(signals), trailing_atr=1).run(candles)
+    assert len(fills) == 1
+    assert fills[0].reason == 'manual'
+    assert fills[0].price == pytest.approx(100 + 4 * sign)
+    assert result.avg_r == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize('side', [Side.LONG, Side.SHORT])
+@pytest.mark.parametrize('trail_distance', [1.0, 2.0])
+@pytest.mark.parametrize('exit_mode', ['manual', 'signal', 'stop'])
+def test_trailing_r_uses_initial_risk_for_all_exit_paths(monkeypatch, side, trail_distance, exit_mode):
+    monkeypatch.setattr('hlbot.backtest.atr', lambda candles, period: [trail_distance] * len(candles))
+    sign = side.sign
+    candles = [Candle(i * 900_000, 100, 100, 100, 100) for i in range(37)]
+    candles[34] = Candle(candles[34].ts, 100, 103 if sign == 1 else 101,
+                         99 if sign == 1 else 97, 100 + 2 * sign)
+    if exit_mode == 'stop':
+        opening, closing = 100 + 2 * sign, 100 + sign
+        low, high = ((99, 103) if sign == 1 else (97, 101))
+        expected_r = (2 - trail_distance) / 20
+    else:
+        opening, closing = 100 + 3 * sign, 100 + 4 * sign
+        low, high = ((102, 105) if sign == 1 else (95, 98))
+        expected_r = (3 if exit_mode == 'signal' else 4) / 20
+    candles[35] = Candle(candles[35].ts, opening, high, low, closing)
+    candles[36] = Candle(candles[36].ts, closing, closing, closing, closing)
+    signals = {candles[33].ts: Signal(side, 'recorded', 10.0)}
+    if exit_mode == 'signal':
+        signals[candles[34].ts] = Signal(Side.SHORT if side is Side.LONG else Side.LONG, 'reverse', 10.0)
+    result = Backtester(cfg(take_profit_r=0, slippage_bps=0, taker_fee_bps=0), 3,
+                        strategy=RecordedStrategy(signals), trailing_atr=1).run(candles)
+    assert result.trades == 1
+    assert result.avg_r == pytest.approx(expected_r)
+    assert result.expectancy == pytest.approx(expected_r)
+
+
 def test_injected_strategy_drives_the_backtest():
     candles = zigzag()
     atr = 1.0

@@ -155,3 +155,19 @@ def test_paper_llm_example_config_is_the_guard_tuple():
     assert cfg.llm_api_key_env == "MARTLLM_API_KEY"
     assert cfg.alert_webhook == ""            # template ships without a live topic
     assert cfg.equity_usd == 25.0
+    assert cfg.llm_extra_body == {"reasoning": {"enabled": False}}
+    assert cfg.llm_daily_spend_cap_usd == 0.05
+
+
+def test_1h_paper_template_enables_experimental_entry_gates():
+    from hlbot.config import load
+    root = Path(__file__).resolve().parent.parent
+    cfg = load(root / "deploy" / "config.paper-llm-1h.example.toml")
+    assert (cfg.mode, cfg.interval) == ("paper", "1h")
+    assert cfg.trend_ema == 200 and cfg.require_trend_filter
+    assert cfg.paper_adx_min == 25 and cfg.paper_breakout_bars == 20
+    assert cfg.paper_swing_lookback == 20
+    assert cfg.llm_extra_body == {"reasoning": {"enabled": False}}
+    assert cfg.daily_new_entry_limit == 0
+    assert cfg.llm_price_in_usd_per_mtok == 0.20597
+    assert cfg.llm_daily_spend_cap_usd == 0.05

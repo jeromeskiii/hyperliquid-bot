@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import time
+from datetime import date
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -13,8 +15,9 @@ from .broker import BrokerError, LiveBroker, PaperBroker
 from .config import Config
 from .models import Candle, ExitReason, Fill, Position, Side
 from .risk import Guard, size_position, utc_day
+from .indicators import atr
 from .state import StateStore
-from .strategy import EmaAtrStrategy
+from .strategy import EmaAtrStrategy, paper_entry_gate, paper_regime_block
 
 INTERVAL_MS = {
     "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
@@ -98,6 +101,42 @@ class Engine:
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
 
+    def _reserve_paper_entry(self, now_ms: int) -> str | None:
+        """Reserve before opening; uncertainty or a failed durable write blocks entries."""
+        day = utc_day(now_ms)
+        old_day = self.state.entry_count_day
+        count = self.state.daily_entry_count
+        try:
+            if old_day:
+                parsed = date.fromisoformat(old_day)
+                if parsed.isoformat() != old_day or old_day > day:
+                    return "entry-accounting-unavailable" if self.cfg.daily_new_entry_limit else None
+            elif count != 0:
+                return "entry-accounting-unavailable" if self.cfg.daily_new_entry_limit else None
+        except (ValueError, TypeError):
+            return "entry-accounting-unavailable" if self.cfg.daily_new_entry_limit else None
+        if old_day != day:
+            self.state.entry_count_day = day
+            self.state.daily_entry_count = 0
+            count = 0
+        if type(count) is not int or count < 0:
+            return "entry-accounting-unavailable" if self.cfg.daily_new_entry_limit else None
+        if self.cfg.daily_new_entry_limit and count >= self.cfg.daily_new_entry_limit:
+            return "daily-entry-limit"
+        self.state.daily_entry_count = count + 1
+        if self.cfg.daily_new_entry_limit:
+            try:
+                self.store.save(self.state)
+                fd = os.open(self.store.path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError as error:
+                self.log(f"entry accounting failed: {error}")
+                return "entry-accounting-unavailable"
+        return None
+
     def _after_close(self, pnl: float, now_ms: int) -> None:
         self.guard.record_close(self.state, pnl, now_ms)
         self.log(f"closed pnl={pnl:.2f} equity={self.state.equity:.2f} "
@@ -106,7 +145,15 @@ class Engine:
 
     def _closed(self, now_ms: int) -> list[Candle]:
         interval_ms = INTERVAL_MS[self.cfg.interval]
-        start = now_ms - interval_ms * (self.strategy.warmup() + 5)
+        warmup = self.strategy.warmup()
+        if isinstance(self.broker, PaperBroker):
+            warmup = max(warmup, self.cfg.paper_breakout_bars + 1,
+                         2 * self.cfg.paper_adx_period if self.cfg.paper_adx_min else 0,
+                         self.cfg.ema_slow if self.cfg.paper_adx_min else 0,
+                         self.cfg.trend_ema if self.cfg.paper_adx_min and self.cfg.require_trend_filter else 0,
+                         self.cfg.paper_htf_multiple * (self.cfg.paper_htf_ema + 1),
+                         self.cfg.atr_period + 2 if self.cfg.paper_trailing_atr else 0)
+        start = now_ms - interval_ms * (warmup + 5)
         candles = self.info.candles(self.cfg.coin, self.cfg.interval, start, now_ms)
         return [c for c in candles if c.ts + interval_ms <= now_ms]
 
@@ -117,13 +164,48 @@ class Engine:
             return self.state.position.entry if self.state.position else self.state.equity
 
     def _sync_strategy(self) -> None:
-        """Give position-aware strategies (the LLM one) the current side."""
-        side = self.state.position.side if self.state.position else None
-        if getattr(self.strategy, "position_side", "unset") != side:
-            self.strategy.position_side = side
-            cache = getattr(self.strategy, "_cache", None)  # not every strategy caches
-            if cache is not None:
-                cache.clear()  # stale entries for the old side
+        """Mirror the held side for short-disabled exit allowances only.
+
+        The LLM prompt is position-blind and caches by candle timestamp alone,
+        so a position change must not clear the cache (that would re-bill).
+        """
+        if hasattr(self.strategy, "position_side"):
+            self.strategy.position_side = (
+                self.state.position.side if self.state.position else None)
+
+    def _daily_cap_reached(self, now_ms: int) -> bool:
+        """Read-only twin of the reservation check; uncertain state defers to it."""
+        limit = self.cfg.daily_new_entry_limit
+        count = self.state.daily_entry_count
+        return bool(limit and self.state.entry_count_day == utc_day(now_ms)
+                    and type(count) is int and count >= limit)
+
+    def _llm_skip_reason(self, blocked: str | None, candles: list[Candle] | None = None,
+                         now_ms: int = 0) -> str | None:
+        """When flat, do not buy an LLM proposal that cannot become an entry."""
+        if self.state.position is not None:
+            return None
+        if blocked:
+            return f"llm-skipped:{blocked}"
+        if isinstance(self.broker, PaperBroker):
+            if self._daily_cap_reached(now_ms):
+                return "llm-skipped:daily-entry-limit"
+            regime = paper_regime_block(self.cfg, candles) if candles else None
+            if regime:
+                return f"llm-skipped:{regime}"
+        spend = getattr(self.strategy, "spend_blocked", None)
+        if callable(spend) and spend():
+            return "llm-skipped:llm-spend-cap"
+        return None
+
+    def _interpret_action(self, proposed: Side | None) -> str:
+        """Map a position-blind proposal onto enter / hold / reverse / exit."""
+        held = self.state.position.side if self.state.position else None
+        if held is None:
+            return "enter" if proposed is not None else "hold"
+        if proposed is None or proposed is held:
+            return "hold"
+        return "reverse" if self.cfg.allow_short else "exit"
 
     # -- live reconciliation --------------------------------------------
     def reconcile_start(self, now_ms: int | None = None) -> None:
@@ -318,6 +400,7 @@ class Engine:
             funding_by_ts: dict[int, float] = {}
             if isinstance(self.broker, PaperBroker) and unseen:
                 funding_by_ts = self._paper_funding_rates(unseen, interval_ms)
+            trail = self._trail_atrs(candles) if self.cfg.paper_trailing_atr else {}
             for candle in (unseen or [latest]):
                 fresh = candle.ts > previous_last
                 funding = funding_by_ts.get(candle.ts) if fresh else None
@@ -327,21 +410,49 @@ class Engine:
                     self._after_close(fill.pnl, candle.ts)
                     self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
                     return f"exit:{fill.reason}"
+                if fresh and trail.get(candle.ts):
+                    # Ratchet only after the old stop was tested on this bar, so
+                    # the tighter stop first applies to the next one.
+                    pos = self.state.position
+                    gap = self.cfg.paper_trailing_atr * trail[candle.ts]
+                    pos.stop = (max(pos.stop, candle.close - gap) if pos.side is Side.LONG
+                                else min(pos.stop, candle.close + gap))
             if is_new and self.state.position:
                 # Live stops are exchange-side, so an opposite cross is the one
-                # exit this loop must perform itself.
+                # exit this loop must perform itself. Still skip the LLM when
+                # the daily spend cap has already been hit.
+                spend = getattr(self.strategy, "spend_blocked", None)
+                if callable(spend) and spend():
+                    self.write_status("llm-spend-cap", mark)
+                    return "hold"
                 signal = self.strategy.evaluate(candles)
-                if signal.side is not None and signal.side is not self.state.position.side:
+                action = self._interpret_action(signal.side)
+                if action in {"reverse", "exit"} and signal.side is not None:
                     fill = self.broker.close(latest.ts, latest.close, ExitReason.SIGNAL.value)
                     self._after_close(fill.pnl, latest.ts)
                     self.write_status(self.guard.blocked(self.state, now_ms, manual), mark)
-                    return f"exit:{fill.reason}"
+                    return f"{action}:{fill.reason}"
         elif is_new:
+            skip = self._llm_skip_reason(blocked, candles, now_ms)
+            if skip:
+                self.write_status(blocked or skip.removeprefix("llm-skipped:"), mark)
+                return "flat"
             signal = self.strategy.evaluate(candles)
-            if signal.side and not blocked and self._fresh(latest, now_ms) and self._spread_ok():
+            action = self._interpret_action(signal.side)
+            if action == "enter" and signal.side and not blocked and self._fresh(latest, now_ms) and self._spread_ok():
+                if isinstance(self.broker, PaperBroker):
+                    entry_block = paper_entry_gate(self.cfg, candles, signal.side)
+                    if entry_block:
+                        self.write_status(entry_block, mark)
+                        return "flat"
                 sizing = size_position(self.cfg, self.state.equity, signal.side, mark,
                                        signal.atr, self.sz_decimals)
                 if sizing:
+                    if isinstance(self.broker, PaperBroker):
+                        entry_block = self._reserve_paper_entry(now_ms)
+                        if entry_block:
+                            self.write_status(entry_block, mark)
+                            return "flat"
                     fill = self.broker.open(signal.side, sizing.size, latest.ts, mark)
                     pos = self.state.position
                     if pos is None:
@@ -375,9 +486,13 @@ class Engine:
                     self.write_status(None, mark)
                     return f"open:{signal.side.value}"
             self.write_status(blocked, mark)
-            return "flat"
+            return "flat" if action != "hold" else "flat"
         self.write_status(blocked, mark)
         return "hold"
+
+    def _trail_atrs(self, candles: list[Candle]) -> dict[int, float]:
+        values = atr(candles, self.cfg.atr_period)
+        return {c.ts: v for c, v in zip(candles, values, strict=True) if v}
 
     def _paper_funding_rates(self, candles: list[Candle], interval_ms: int) -> dict[int, float]:
         """Map historical hourly funding to each replayed paper candle.

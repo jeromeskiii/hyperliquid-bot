@@ -89,4 +89,6 @@ class AccountState:
     day_start_equity: float = 0.0
     halted_reason: str | None = None
     last_candle_ts: int = 0
+    entry_count_day: str = ""
+    daily_entry_count: int | None = 0
     fills: list[Fill] = field(default_factory=list)

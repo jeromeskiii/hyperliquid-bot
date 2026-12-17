@@ -1,0 +1,48 @@
+# Independent paper experiment template; copy to a separate config and state
+# directory. Do not point this configuration at live state or orders.
+network = "mainnet"
+mode = "paper"
+coin = "SOL"
+strategy = "llm"
+interval = "1h"
+ema_fast = 5
+ema_slow = 13
+trend_ema = 200
+require_trend_filter = true
+paper_adx_min = 25.0
+paper_adx_period = 14
+paper_breakout_bars = 20
+paper_swing_lookback = 20
+daily_new_entry_limit = 0  # disabled until the operator chooses a limit
+allow_short = true
+atr_period = 14
+stop_atr = 2.0
+take_profit_r = 2.0
+
+equity_usd = 25.0
+risk_per_trade_pct = 1.0
+max_leverage = 3.0
+max_notional_pct = 300.0
+min_notional_usd = 11.0
+daily_loss_limit_pct = 3.0
+max_consecutive_losses = 3
+cooldown_minutes = 60
+slippage_bps = 5.0
+taker_fee_bps = 4.5
+maker_fee_bps = 1.5
+max_spread_bps = 5.0
+poll_seconds = 5
+
+llm_base_url = "https://api.martllm.com/v1"
+llm_model = "deepseek/deepseek-v4.1-flash-uncensored"
+llm_api_key_env = "MARTLLM_API_KEY"
+llm_temperature = 0.2
+llm_json_mode = false
+# Provider/model support varies; confirm usage and cost before relying on this.
+llm_extra_body = { reasoning = { enabled = false } }
+# Experiment only; the global default remains unchanged.
+llm_min_confidence = 0.65
+# MartLLM /v1/models offers_now for deepseek-v4.1-flash-uncensored (2026-12-17).
+llm_price_in_usd_per_mtok = 0.20597
+llm_price_out_usd_per_mtok = 0.82388
+llm_daily_spend_cap_usd = 0.05

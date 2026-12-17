@@ -33,6 +33,7 @@ def state_to_dict(state: AccountState) -> dict:
         "consecutive_losses": state.consecutive_losses, "cooldown_until": state.cooldown_until,
         "day": state.day, "day_start_equity": state.day_start_equity,
         "halted_reason": state.halted_reason, "last_candle_ts": state.last_candle_ts,
+        "entry_count_day": state.entry_count_day, "daily_entry_count": state.daily_entry_count,
         "fills": [_fill_to_dict(f) for f in state.fills[-200:]],
     }
 
@@ -51,6 +52,9 @@ def state_from_dict(raw: dict) -> AccountState:
         cooldown_until=int(raw.get("cooldown_until", 0)), day=str(raw.get("day", "")),
         day_start_equity=float(raw.get("day_start_equity", 0.0)),
         halted_reason=raw.get("halted_reason"), last_candle_ts=int(raw.get("last_candle_ts", 0)),
+        entry_count_day=raw.get("entry_count_day", raw.get("day", "")),
+        daily_entry_count=raw.get("daily_entry_count") if type(raw.get("daily_entry_count")) is int
+                          and raw["daily_entry_count"] >= 0 else None,
         fills=[_fill_from_dict(f) for f in raw.get("fills", [])],
     )
 

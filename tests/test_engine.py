@@ -84,6 +84,100 @@ def test_opens_on_signal(tmp_path):
     assert pos.take_profit - pos.entry == pytest.approx(1.5 * risk)
 
 
+def test_skips_strategy_when_flat_and_entries_blocked(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, _ = build(tmp_path, now)
+    engine.kill_file.write_text("halt\n", encoding="utf-8")
+    assert engine.step(now) == "flat"
+    assert engine.strategy.calls == 0
+    assert engine.state.position is None
+
+
+def test_interpret_action_matrix():
+    class Stub:
+        pass
+    stub = Stub()
+    stub.cfg = cfg()
+    stub.state = type("S", (), {"position": None})()
+    assert Engine._interpret_action(stub, Side.LONG) == "enter"
+    assert Engine._interpret_action(stub, None) == "hold"
+    stub.state.position = type("P", (), {"side": Side.LONG})()
+    assert Engine._interpret_action(stub, Side.LONG) == "hold"
+    assert Engine._interpret_action(stub, Side.SHORT) == "reverse"
+    stub.cfg = cfg(allow_short=False)
+    assert Engine._interpret_action(stub, Side.SHORT) == "exit"
+
+
+def test_paper_entry_cap_survives_restart_and_rolls_at_utc_day(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, info = build(tmp_path, now, daily_new_entry_limit=1)
+    assert engine.step(now) == 'open:long'
+    engine.broker.close(now, 100, 'manual')
+    engine.store.save(engine.state)
+    restarted, _, next_info = build(tmp_path, now + INTERVAL_MS['15m'], daily_new_entry_limit=1)
+    assert restarted.step(now + INTERVAL_MS['15m']) == 'flat'
+    assert restarted.state.position is None
+    tomorrow = (now // 86_400_000 + 1) * 86_400_000 + INTERVAL_MS['15m']
+    next_info.last_ts = tomorrow - INTERVAL_MS['15m']
+    restarted.strategy = FakeStrategy()
+    assert restarted.step(tomorrow) == 'open:long'
+
+
+def test_paper_entry_cap_preserves_signal_exit(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, info = build(tmp_path, now, daily_new_entry_limit=1)
+    assert engine.step(now) == 'open:long'
+    info.last_ts += INTERVAL_MS['15m']
+    engine.strategy = FakeStrategy(Side.SHORT)
+    assert engine.step(now + INTERVAL_MS['15m']) == 'reverse:signal'
+
+
+def test_paper_entry_cap_blocks_unknown_legacy_accounting(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, _ = build(tmp_path, now, daily_new_entry_limit=1)
+    engine.state.entry_count_day = utc_day(now)
+    engine.state.daily_entry_count = None
+    assert engine.step(now) == 'flat'
+    assert engine.state.position is None
+    assert json.loads((tmp_path / 'status.json').read_text())['blocked'] == 'entry-accounting-unavailable'
+
+
+def test_paper_entry_cap_fails_closed_on_state_write_error(tmp_path, monkeypatch):
+    now = 1_800_000_000_000
+    engine, _, _ = build(tmp_path, now, daily_new_entry_limit=1)
+    def fail(_state):
+        raise OSError('disk failure')
+    monkeypatch.setattr(engine.store, 'save', fail)
+    assert engine.step(now) == 'flat'
+    assert engine.state.position is None
+
+
+def test_paper_gates_block_flat_entry_but_not_opposite_signal_or_stop(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, info = build(tmp_path, now, paper_adx_min=25, paper_breakout_bars=10)
+    assert engine.step(now) == 'flat'
+    assert engine.state.position is None
+    engine.cfg = cfg()  # establish a position without the entry gates
+    info.last_ts += INTERVAL_MS['15m']
+    engine.strategy = FakeStrategy()
+    assert engine.step(now + INTERVAL_MS['15m']) == 'open:long'
+    engine.cfg = cfg(paper_adx_min=25, paper_breakout_bars=10)
+    info.last_ts += INTERVAL_MS['15m']
+    engine.strategy = FakeStrategy(Side.SHORT)
+    assert engine.step(now + 2 * INTERVAL_MS['15m']) == 'reverse:signal'
+
+
+def test_paper_entry_cap_does_not_prevent_stop(tmp_path):
+    now = 1_800_000_000_000
+    engine, _, info = build(tmp_path, now, daily_new_entry_limit=1, paper_adx_min=25)
+    engine.cfg = cfg(daily_new_entry_limit=1)
+    assert engine.step(now) == 'open:long'
+    engine.cfg = cfg(daily_new_entry_limit=1, paper_adx_min=25)
+    engine.state.position.stop = 99.8
+    info.last_ts += INTERVAL_MS['15m']
+    assert engine.step(now + INTERVAL_MS['15m']) == 'exit:stop'
+
+
 def test_short_signal(tmp_path):
     now = 1_800_000_000_000
     engine, _, _ = build(tmp_path, now, side=Side.SHORT)
@@ -307,7 +401,7 @@ def test_live_opposite_signal_closes(tmp_path, monkeypatch):
     engine = Engine(c, info, broker, store, FakeStrategy(side=Side.SHORT), Guard(c), tmp_path, lambda m: None)
     engine.state.position = Position(Side.LONG, 1, 100.0, 99.0, 102.0, info.last_ts)
     engine.state.last_candle_ts = info.last_ts - INTERVAL_MS["15m"]
-    assert engine.step(now) == "exit:signal"
+    assert engine.step(now) == "reverse:signal"
     assert engine.state.position is None
 
 

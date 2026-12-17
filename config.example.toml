@@ -48,8 +48,23 @@ llm_api_key_env = "MARTLLM_API_KEY"
 llm_temperature = 0.2
 llm_json_mode = false          # set true for models that support response_format
 llm_min_confidence = 0.6     # below this, the model's proposal is ignored
+# Model-specific request fields. Reasoning traces bill as output tokens.
+llm_extra_body = { reasoning = { enabled = false } }
 # Reference prices (USD per million tokens) for the per-call cost estimate in
-# <data-dir>/llm_log.jsonl and status.json. The gateway reprices; these are an
-# accounting aid, not a bill. 0 keeps logging tokens with a zero estimate.
+# <data-dir>/llm_log.jsonl and status.json. Read off GET /v1/models.
 llm_price_in_usd_per_mtok = 0.0
 llm_price_out_usd_per_mtok = 0.0
+# Soft daily estimated LLM spend cap (UTC). 0 disables. Engine skips further
+# LLM calls once the running estimate reaches the cap.
+llm_daily_spend_cap_usd = 0.0
+
+# Paper-only entry safeguards (rejected when mode = "live"). All off at 0.
+# With strategy = "llm" the regime gates run BEFORE the model call, so a bar
+# that could not become an entry costs no tokens.
+# paper_adx_min = 25.0          # ADX chop filter + close > fast EMA > slow EMA (and trend_ema)
+# paper_breakout_bars = 20      # entry must close beyond the prior N-bar high/low
+# daily_new_entry_limit = 2     # max new entries per UTC day
+# paper_swing_lookback = 20     # prior N-bar high/low shown to the LLM
+# paper_htf_multiple = 4        # higher-timeframe trend shown to the LLM (4 bars per HTF bar)
+# paper_htf_ema = 20            # EMA period on the aggregated HTF closes
+# paper_trailing_atr = 3.0      # ratchet the stop to close -/+ N ATR after each bar

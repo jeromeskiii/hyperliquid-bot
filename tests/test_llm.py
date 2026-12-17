@@ -53,7 +53,9 @@ def test_parse_decision_malformed_raises(reply):
 # -- strategy behaviour ----------------------------------------------------
 
 def make_strategy(reply, **overrides):
-    cfg = validate(Config(strategy="llm", **overrides))
+    options = dict(ema_fast=5, ema_slow=13, trend_ema=13)
+    options.update(overrides)
+    cfg = validate(Config(strategy="llm", **options))
     client = FakeClient(reply)
     return LlmStrategy(cfg, client), client
 
@@ -101,6 +103,34 @@ def test_configured_atr_drives_signal_and_prompt():
     assert f"ATR3={expected:.6g}" in client.prompts[0]
 
 
+def test_prompt_uses_configured_emas_and_neutral_instructions():
+    from hlbot.llm import SYSTEM_PROMPT
+    strategy, client = make_strategy('{"side":"none","confidence":0.7}', ema_fast=7, ema_slow=19, trend_ema=19)
+    strategy.evaluate(candles_from([100.0] * 40))
+    assert 'EMA7=' in client.prompts[0] and 'EMA19=' in client.prompts[0]
+    assert 'most of the time' not in SYSTEM_PROMPT
+    assert 'stop-loss' not in SYSTEM_PROMPT
+    assert '0.6' not in SYSTEM_PROMPT
+    assert 'probability that price hits the take-profit' in SYSTEM_PROMPT
+    assert 'holding' not in client.prompts[0]
+    assert 'P(hit TP before stop)' in client.prompts[0]
+
+
+def test_paper_swing_context_uses_prior_bars_only():
+    strategy, client = make_strategy('{"side":"none","confidence":0.7}', paper_swing_lookback=3)
+    candles = candles_from([100.0] * 39 + [120.0])
+    strategy.evaluate(candles)
+    assert 'Prior 3-bar high=101 low=99' in client.prompts[0]
+
+
+def test_large_ema_period_waits_for_enough_history():
+    strategy, client = make_strategy('{"side":"none","confidence":0.7}', ema_slow=60, trend_ema=60)
+    assert strategy.evaluate(candles_from([100.0] * 59)).reason == 'warmup'
+    assert not client.prompts
+    strategy.evaluate(candles_from([100.0] * 60))
+    assert 'EMA60=100' in client.prompts[0]
+
+
 def test_large_atr_period_waits_for_enough_history():
     strategy, client = make_strategy('{"side": "long", "confidence": 0.9}', atr_period=50)
     assert strategy.evaluate(candles_from([100.0] * 50)).reason == "warmup"
@@ -132,15 +162,14 @@ def test_reply_is_cached_per_candle():
     assert len(client.prompts) == 1
 
 
-def test_position_side_changes_invalidate_cache():
+def test_cache_key_is_candle_timestamp_alone():
     strategy, client = make_strategy('{"side": "none", "confidence": 0.1}')
     candles = candles_from([100.0] * 40)
     strategy.evaluate(candles)
-    strategy.position_side = Side.LONG
-    strategy._cache.clear()  # engine does this on a position change
+    strategy.position_side = Side.LONG  # engine mirrors side; must not re-bill
     strategy.evaluate(candles)
-    assert len(client.prompts) == 2
-    assert "holding long" in client.prompts[1]
+    assert len(client.prompts) == 1
+    assert "holding" not in client.prompts[0]
 
 
 def test_hold_decisions_are_logged():
@@ -433,7 +462,8 @@ class UsageClient(FakeClient):
 
 
 def make_cost_strategy(reply, tmp_path, **overrides):
-    base = dict(llm_price_in_usd_per_mtok=0.2, llm_price_out_usd_per_mtok=0.8)
+    base = dict(llm_price_in_usd_per_mtok=0.2, llm_price_out_usd_per_mtok=0.8,
+                ema_fast=5, ema_slow=13, trend_ema=13)
     base.update(overrides)
     cfg = validate(Config(strategy="llm", **base))
     client = UsageClient(reply)
@@ -547,3 +577,23 @@ def test_client_usage_missing_stays_none(monkeypatch):
 def test_negative_llm_price_rejected():
     with pytest.raises(ConfigError, match="llm_price_in_usd_per_mtok"):
         validate(Config(strategy="llm", llm_price_in_usd_per_mtok=-1))
+
+
+def test_daily_spend_cap_blocks_further_calls(tmp_path):
+    strategy, client = make_cost_strategy(
+        '{"side": "long", "confidence": 0.9}', tmp_path,
+        llm_daily_spend_cap_usd=0.0001, llm_price_in_usd_per_mtok=1.0,
+        llm_price_out_usd_per_mtok=1.0)
+    first = candles_from([100.0] * 40)
+    assert strategy.evaluate(first).side is Side.LONG
+    assert strategy.spend_blocked()
+    later = candles_from([100.0] * 39 + [101.0])
+    later[-1] = type(later[-1])(later[-1].ts + 60_000, 101, 101, 101, 101)
+    signal = strategy.evaluate(later)
+    assert signal.side is None and signal.reason == "llm-spend-cap"
+    assert len(client.prompts) == 1
+
+
+def test_config_rejects_negative_spend_cap():
+    with pytest.raises(ConfigError, match="llm_daily_spend_cap_usd"):
+        validate(Config(llm_daily_spend_cap_usd=-1))
