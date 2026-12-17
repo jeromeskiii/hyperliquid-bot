@@ -93,7 +93,8 @@ hlbot/backtest.py    deterministic historical simulation
 hlbot/state.py       atomic JSON state, directory lock
 hlbot/alert.py       webhook alerts for guard trips and a silent loop
 hlbot/watch.py       read-only stop check, off-host deadman, fill ledger, daily digest
-hlbot/cli.py         init / doctor / account / transfer / backtest / run / status / halt / resume / heartbeat / watch
+hlbot/analyzer.py    forensic wallet report: behavior, skill vs luck, regime (optional deps)
+hlbot/cli.py         init / doctor / account / analyze / transfer / backtest / run / status / halt / resume / heartbeat / watch
 ```
 
 ## Install
@@ -242,6 +243,25 @@ The info API returns at most 5000 candles per request, so a `--days` window
 longer than that truncates from the start: 90 days of 5m is really the last
 ~17 days. Read the `candles` field before believing a window. One run is one
 sample; vary the timeframe and funding and see whether anything survives.
+
+## Wallet analyzer
+
+Forensic report on any Hyperliquid wallet, key not needed. Installs optional
+pandas/numpy/scipy/matplotlib/pyarrow deps:
+
+```sh
+.venv/bin/pip install -e '.[analyzer]'
+.venv/bin/hlbot analyze 0xWALLET_ADDRESS
+```
+
+Answers three questions from public fills, TWAP slices, funding, live account
+state and 15m candles: what it trades and how, whether returns are skill or luck
+(win rate, profit factor, t-test, concentration), and whether it still works
+(realized PnL, fees/funding, recent decay, BTC vol regime, live exposure).
+Writes `reports/<wallet>/{report.md,metrics.json,charts.png}` and caches under
+`data/analyzer-hyperliquid/`. Use `--refresh` to refetch, `--days N` to narrow
+history, `--no-momentum` to skip candles. Full notes:
+[docs/analyzer-hyperliquid.md](docs/analyzer-hyperliquid.md).
 
 ## Testnet
 
