@@ -319,3 +319,17 @@ replay validates. No live strategy stop/TP/risk parameter changes.
   confirm exchange-side stops while the loop is down.
 - `tools/geometry_sweep.py` is a free EMA geometry probe — not an LLM edge claim.
 - Prior OPS-8 testnet pass and heartbeat exit-78 remain open.
+
+## Workspace cleanup (2026-12-17)
+
+Removed ephemeral `/tmp/hlbot-*.log` validation logs after the PR checks went
+green. **Kept** (gitignored under `data/`):
+
+- `data/llm-replay-cache/` — raw model replies keyed by candle; makes ladder
+  reruns free and supports future prompt comparisons.
+- `data/llm-experiment-ladder/` — bounded ladder JSON reports + `summary.json`
+  cited in the validation table above.
+
+Tracked reproducibility tooling stays in-tree: `hlbot/llm_replay.py`,
+`tools/llm_experiment_ladder.py`, `tools/geometry_sweep.py`, and the hermetic
+tests under `tests/test_llm*.py` / `tests/test_regime_gates.py`.
