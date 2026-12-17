@@ -333,3 +333,227 @@ green. **Kept** (gitignored under `data/`):
 Tracked reproducibility tooling stays in-tree: `hlbot/llm_replay.py`,
 `tools/llm_experiment_ladder.py`, `tools/geometry_sweep.py`, and the hermetic
 tests under `tests/test_llm*.py` / `tests/test_regime_gates.py`.
+
+---
+
+# Analyzer production-readiness batch (2026-12-17)
+
+Source: Production Readiness Review (Protocol v3.0) on branch
+`feat/analyzer-hyperliquid` at `4784f76`. Scope: Medium-severity findings
+(`GAP-001`, `GAP-002`, `GAP-004`, `GAP-006`, `GAP-007`). Low-severity and
+previously documented runtime risks (`GAP-003`, `GAP-005`, `GAP-008`) are
+tracked under Outstanding work / Remaining risks (with README validation/count
+updates covered in documentation step 5).
+
+## GAP-001 — Silent partial or empty data after 429/5xx retry exhaustion
+
+- **Severity / affected components:** Medium. `hlbot/analyzer.py` (`hl_info`,
+  `_fetch_paged_fills`, `load_fills`, `fetch_funding`, `fetch_account`,
+  `fetch_candles`, `build_verdicts`, `render_report`, `run`).
+- **Impact:** Under Hyperliquid rate limiting (HTTP 429) or transient 5xx
+  outages, exhausting retries returns `None` instead of raising. Callers treat
+  `None` as end-of-history: `_fetch_paged_fills` returns `(rows, truncated=False)`,
+  silently omitting remaining fills or funding and producing understated reports
+  without a truncation warning. On page-1 exhaustion, `run()` misreports the
+  failure as "No fills returned" instead of an API failure, and failed
+  funding/account/candle calls can poison local caches with incomplete data.
+- **Root cause:** `hl_info()` falls through `return None` when every retry hits
+  HTTP 429 or 5xx (no `RequestException` is raised, so `last` remains `None`).
+  `_fetch_paged_fills()` treats `not js` as normal loop termination without
+  marking truncation, and `fetch_funding`/`fetch_account`/`fetch_candles` write
+  partial or empty results to cache even after an API failure.
+- **Recommended remediation:**
+  1. Track the last HTTP status in `hl_info()` and raise `RuntimeError` when all
+     429/5xx retries are exhausted.
+  2. In `_fetch_paged_fills()`, catch `(RuntimeError, requests.RequestException)`
+     per page, log a clear incomplete-fetch warning, and return `(rows, True)`
+     (and signal API error so `load_fills` does not poison the fills parquet
+     cache with an error-truncated snapshot).
+  3. In `run()`, if `fills.empty and truncated`, raise a `RuntimeError` stating
+     that fill retrieval failed/rate-limited rather than claiming the wallet has
+     no history.
+  4. In `build_verdicts()` / `render_report()`, emit an explicit truncation
+     warning when `summary["truncated"]` is `True`.
+  5. Skip writing local caches in `fetch_funding()`, `fetch_account()`, and
+     `fetch_candles()` when an API call fails so transient outages do not stick.
+- **Acceptance criteria:**
+  - `hl_info()` raises `RuntimeError` after exhausting 429/5xx retries.
+  - Mid-pagination 429 exhaustion in `_fetch_paged_fills()` / `load_fills()`
+    returns `truncated=True`, logs a warning, does not cache the errored partial
+    snapshot, and `render_report()` / `build_verdicts()` surfaces a truncation
+    warning.
+  - First-page 429 exhaustion causes `run()` / CLI `hlbot analyze` to fail with
+    a non-zero exit and an API-failure error message.
+  - `fetch_funding()` on 429 exhaustion does not overwrite/poison cache with
+    empty data.
+- **Residual risk:** Hyperliquid public info endpoints remain subject to
+  upstream rate limits; if funding or candles fail while fills succeed, the
+  report still renders best-effort without those auxiliary datasets (logged to
+  stderr and uncached so the next run retries).
+
+## GAP-002 — Corrupt parquet caches abort the analyzer
+
+- **Severity / affected components:** Medium. `hlbot/analyzer.py` (`load_fills`,
+  `fetch_btc_daily_rv`, `fetch_funding`, `fetch_candles`).
+- **Impact:** A truncated, half-written, or corrupted parquet file under
+  `data/analyzer-hyperliquid/` crashes `load_fills()` or `fetch_btc_daily_rv()`
+  with an unhandled `pyarrow.lib.ArrowInvalid` (or `OSError`/`KeyError`),
+  blocking analysis until the user manually locates and deletes cache files or
+  knows to pass `--refresh`.
+- **Root cause:** `load_fills()` (line 187) and `fetch_btc_daily_rv()` (line
+  408) call `pd.read_parquet(cache)` without exception handling, and parquet
+  writes overwrite the target path directly rather than atomically via a temp
+  file. `fetch_funding()` and `fetch_candles()` swallow read errors silently
+  without unlinking corrupt files or logging recovery.
+- **Recommended remediation:**
+  1. Wrap `pd.read_parquet(cache)` (and required column validation) in
+     `load_fills()`, `fetch_btc_daily_rv()`, `fetch_funding()`, and
+     `fetch_candles()` in `try ... except Exception`, log the corrupt cache file,
+     unlink it (plus any `.truncated` sidecar for fills), and fall through to
+     refetch.
+  2. Write parquet caches atomically via a sibling `.tmp` file replaced onto the
+     target path so interrupted runs do not leave partial parquet files.
+- **Acceptance criteria:**
+  - Corrupt bytes in fills, funding, candles, and `btc_rv` parquet caches each
+    recover automatically without crashing, log a recovery notice, remove the
+    corrupt file, and refetch fresh data.
+  - `--refresh` continues to bypass existing caches cleanly.
+- **Residual risk:** If the upstream API is simultaneously unreachable while a
+  corrupt cache is unlinked, recovery fails with the API error rather than
+  serving stale data; disk-full or permission errors during cache write are
+  non-fatal for auxiliary caches and still surface on fills cache failure.
+
+## GAP-004 — CI and documented dev install skip functional analyzer tests
+
+- **Severity / affected components:** Medium (G7 testing gate blocker).
+  `.github/workflows/ci.yml`, `README.md`, `tests/test_analyzer.py`.
+- **Impact:** CI installs `pip install -e '.[dev]'`, omitting the optional
+  `[analyzer]` extra. Every functional test in `tests/test_analyzer.py` uses
+  `pytest.importorskip(...)`, so CI skips analyzer coverage silently and can
+  merge broken analyzer changes while reporting green.
+- **Root cause:** `.github/workflows/ci.yml` and the `README.md` install snippet
+  were not updated when `[analyzer]` was added as an optional extra in
+  `pyproject.toml`.
+- **Recommended remediation:**
+  1. Update `.github/workflows/ci.yml` to install `pip install -e '.[dev,analyzer]'`
+     so CI executes all analyzer tests with 0 skipped while keeping `pip install -e .`
+     lightweight (preserving the G2 optional-dependency boundary).
+  2. Update `README.md` install and test instructions to specify
+     `pip install -e '.[dev,analyzer]'` for running the full test suite (noting
+     `pip install -e .` for core trading only).
+  3. Add a regression test in `tests/test_analyzer.py` asserting that
+     `.github/workflows/ci.yml` installs the `analyzer` extra.
+- **Acceptance criteria:**
+  - `.github/workflows/ci.yml` installs `.[dev,analyzer]`.
+  - Regression test fails before the CI change and passes after.
+  - Full test suite runs with **0 skipped** under the documented dev+analyzer
+    install.
+- **Residual risk:** Core-only installs (`pip install -e .`) still skip
+  analyzer tests if someone runs pytest without `[analyzer]`; optional-import
+  isolation for `hlbot.cli` is verified by a dedicated unit test that simulates
+  missing analyzer deps.
+
+## GAP-006 — Thin automated test coverage for `hlbot/analyzer.py`
+
+- **Severity / affected components:** Medium. `tests/test_analyzer.py` covering
+  `hlbot/analyzer.py` (1,656 lines) and `hlbot/cli.py` (`cmd_analyze`).
+- **Impact:** With only 3 tests (CLI flag parsing, one 2-fill episode, and
+  empty-fills error), regressions in pagination, HTTP retry/error handling,
+  funding/account/portfolio parsing, episode flips/resyncs, skill/regime/entry-
+  timing math, chart/report generation, corrupt-cache recovery, or CLI error
+  handling would ship undetected.
+- **Root cause:** Initial analyzer integration ported the standalone script with
+  minimal smoke tests.
+- **Recommended remediation:** Expand `tests/test_analyzer.py` with hermetic,
+  mocked-HTTP offline tests covering:
+  - `hl_info` 429/5xx retry-then-succeed and retry exhaustion (`GAP-001`).
+  - `_fetch_paged_fills` multi-page boundary, TWAP nested unpacking, `tid`
+    deduping, and mid-pagination 429 truncation.
+  - `load_fills` regular+TWAP merge, `max_trades` cap, and corrupt-cache
+    recovery across fills, funding, candles, and `btc_rv` (`GAP-002`).
+  - `fetch_funding`, `fetch_account`, `parse_portfolio`, and `parse_live`.
+  - `reconstruct_episodes` flips (`Long > Short`), preexisting inferred entries,
+    and open positions.
+  - `analyze_skill`, `build_daily`, `analyze_regime` (including BTC RV terciles
+    and correlation), and `entry_timing` (candle lookback alignment).
+  - Full offline `analyzer.run()` generating `report.md`, `metrics.json`, and
+    `charts.png`, including truncation warning verification.
+  - `cmd_analyze` / `analyzer.main` CLI failure paths (invalid wallet, missing
+    wallet, API failure exit 1, missing optional deps error message).
+- **Acceptance criteria:** All new offline tests pass with mocked HTTP and zero
+  network access, exercising each listed path in `hlbot/analyzer.py` and
+  `hlbot/cli.py`.
+- **Residual risk:** Mocked HTTP validates logic and error contracts against
+  expected Hyperliquid/Binance.US schemas; upstream API schema drift still
+  requires periodic live smoke checks.
+
+## GAP-007 — Target deployment, testnet, and rollback validation externally blocked
+
+- **Severity / affected components:** Medium (G10 deployment/rollback gate —
+  **BLOCKED externally**). Operational environment: live `data/live3/KILL`,
+  funded testnet wallet (`OPS-8`), `deploy/` launchd jobs, heartbeat plist.
+- **Impact:** Live deployment and rollback on the final commit have not been
+  exercised end-to-end against Hyperliquid testnet, no `com.hlbot` launchd jobs
+  are loaded, and the heartbeat launchd plist is not installed.
+- **Root cause:** External operational prerequisite (requires funded testnet
+  credentials, live launchd host control, and operator sign-off to unhalt or
+  install jobs); cannot be automated safely in a hermetic code remediation pass.
+- **Recommended remediation:** Out of scope for code-only remediation. Before
+  removing `data/live3/KILL`, operator must run one funded testnet entry +
+  stop-out pass on the release SHA, execute and log a rollback drill, and load
+  the heartbeat launchd job.
+- **Acceptance criteria:** Recorded G10 evidence on the release SHA (funded
+  testnet entry/stop-out, rollback drill, loaded heartbeat job). **Blocked
+  externally.**
+- **Residual risk:** Until G10 is completed, production deployment remains
+  unvalidated; live trading stays safely halted (`KILL`) and flat.
+
+## Validation results (Analyzer production-readiness batch)
+
+Branch: `feat/analyzer-hyperliquid` (base `4784f76`).
+
+Commands executed:
+
+```sh
+.venv/bin/python -m pytest -o addopts="" -v tests/test_analyzer.py
+.venv/bin/python -m pytest tests/test_analyzer.py tests/test_cli.py
+.venv/bin/python -m pytest
+.venv/bin/python -m compileall -q hlbot
+```
+
+- **Pre-fix red check** (`tests/test_analyzer.py` before code/CI edits):
+  **10 failed, 10 passed** — all GAP-001 (6), GAP-002 (3), and GAP-004 (1)
+  regression tests failed as expected before the fix.
+- **Post-fix targeted (`tests/test_analyzer.py`)**: **20 passed / 0 failed /
+  0 skipped / 0 blocked** (1.11s).
+- **Post-fix targeted (`tests/test_analyzer.py tests/test_cli.py`)**:
+  **31 passed / 0 failed / 0 skipped / 0 blocked** (1.86s).
+- **Post-fix full suite (`.venv/bin/python -m pytest`)**: **316 passed /
+  0 failed / 0 skipped / 0 blocked** (2.97s; +17 tests over 299 baseline on
+  `4784f76`, 0 regressions).
+- **Bytecode compile (`compileall -q hlbot`)**: exit 0.
+
+| Finding | Verification | Result |
+|---|---|---|
+| GAP-001 | `test_hl_info_raises_after_429_exhaustion`, `test_fetch_paged_fills_marks_truncated_on_mid_pagination_429`, `test_load_fills_skips_cache_on_api_error_truncation`, `test_run_first_page_429_raises_api_error_not_no_fills`, `test_verdicts_and_report_surface_truncation_warning`, `test_fetch_funding_429_exhaustion_does_not_poison_cache` | **PASS** (all acceptance criteria met) |
+| GAP-002 | `test_load_fills_recovers_from_corrupt_parquet_cache`, `test_fetch_btc_daily_rv_recovers_from_corrupt_parquet_cache`, `test_fetch_funding_and_candles_recover_from_corrupt_parquet_cache` | **PASS** (all acceptance criteria met) |
+| GAP-004 | `test_ci_workflow_installs_analyzer_extra` + full suite 0 skipped | **PASS** (all acceptance criteria met) |
+| GAP-006 | `test_hl_info_retries_on_429_and_5xx_then_succeeds`, `test_load_fills_pagination_twap_merge_dedupe_and_max_trades_cap`, `test_account_and_portfolio_parsing`, `test_reconstruct_episodes_flip_inferred_and_open`, `test_skill_regime_and_entry_timing_math`, `test_run_end_to_end_offline_generates_report_metrics_and_chart`, `test_cli_analyze_error_paths_and_missing_deps` | **PASS** (all acceptance criteria met) |
+| GAP-007 | Funded testnet pass (`OPS-8`), rollback drill, heartbeat launchd job | **BLOCKED** (external ops prerequisite) |
+
+## Outstanding work (out of scope)
+
+- **GAP-003 (Low):** `get_json()` in `hlbot/analyzer.py` (Binance.US klines
+  path) still raises `TypeError: exceptions must derive from BaseException` if
+  all 429/5xx retries are exhausted with no `RequestException`. Low-severity;
+  currently caught and logged by `fetch_btc_daily_rv()`.
+- **GAP-007 / OPS-8 (Medium, externally blocked):** Funded testnet entry and
+  stop-out validation on the final SHA, documented rollback drill, and loading
+  `com.hlbot` / heartbeat launchd jobs before unhalting live (`data/live3/KILL`).
+- **GAP-008 (High, documented runtime risk):** Stale `certifi` CA bundle path
+  after moving a checkout under a running process; mitigated while live is
+  halted, follow-up is exiting non-zero on missing CA bundle so `KeepAlive`
+  restarts the interpreter.
+- **Analyzer HTTP stack deduplication:** `hlbot/analyzer.py` uses `requests`
+  separately from `hlbot/api.py` (`httpx` `InfoClient`) to preserve the optional
+  dependency boundary; left unrefactored as out of scope.

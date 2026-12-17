@@ -17,6 +17,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-      - run: pip install -e '.[dev]'
+      - run: pip install -e '.[dev,analyzer]'
       - run: python -m pytest
       - run: python -m compileall -q hlbot
