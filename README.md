@@ -523,7 +523,9 @@ acceptance criteria. On branch `feat/analyzer-hyperliquid` (2026-12-17):
   (missing `usage` undercounts); while a position is open, reverse/exit
   proposals can still bill until the cap trips; offline ladder first passes
   spend tokens; confidence floor needs joined outcomes before changing
-  parameters.
+  parameters. Replay cache hits now require the same coin, interval, model and
+  prompt (`M1`); unkeyed legacy cache rows are ignored. Paper trailing-stop ATR
+  window length versus the backtester (`M2`) is deferred.
 - **Runtime certifi path (`GAP-008`, high after checkout move):** Moving a
   checkout under a running process invalidates the cached `certifi` CA path
   until the interpreter restarts.
