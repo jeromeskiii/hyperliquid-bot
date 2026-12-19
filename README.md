@@ -431,6 +431,29 @@ to `~/Library/Logs/hlbot/`, not `data/`. An exFAT disk can also drop mid-run
 (`Device not configured`): the loop dies, the restarted process reconciles the
 exchange position, and the exchange-side stop keeps working while it is down.
 
+### Rollback
+
+To roll the deploy back to a previous release SHA:
+
+1. `hlbot halt --data-dir data/live3` (creates `KILL`) and wait for the loop to
+   stop writing `status.json`; confirm the account is flat and any exchange
+   stops are cancelled. Never roll back while a position is open.
+2. Load the previous SHA in a detached worktree, or check it out in place:
+   `git worktree add --detach /tmp/hlbot-rollback <sha>`.
+3. Validate it read-only against the live API from that worktree before
+   restarting the job (the venv can come from the main checkout):
+   `PYTHONPATH=/tmp/hlbot-rollback .venv/bin/python -m hlbot.cli doctor --live
+   --key-file keys/mainnet.key --config config.toml`.
+4. Load the heartbeat job (`com.hlbot.heartbeat.plist`) if it is not already
+   running; a silent loop must page someone.
+5. Only then remove `KILL` (`hlbot resume`) and let `KeepAlive` restart the loop.
+   To roll forward, repeat with the current `main` SHA.
+
+Drill 2026-12-19: started the previous release `b57aa8c` from a detached
+worktree and ran `doctor --live` against mainnet; the key loaded, signing was
+accepted for the unified account, 37.65 spot USDC collateral, no positions and
+no open orders. Nothing was sent to the exchange and `KILL` stayed in place.
+
 ## Safety model and limits
 
 - Signing happens locally through the official `hyperliquid-python-sdk`; no key

@@ -687,8 +687,8 @@ restate or revise that experiment's numbers.
 
 ## Outstanding work
 
-- No open code deferrals. M2 is fixed below; the remaining items are
-  operational (review path, heartbeat exit 78, funded testnet pass OPS-8).
+- No open code deferrals. M2 is fixed below; remaining operational items
+  are tracked in "Ops follow-up (2026-12-19)".
 
 ## Workspace cleanup (M1, 2026-12-19)
 
@@ -718,4 +718,42 @@ restate or revise that experiment's numbers.
   does not set `paper_trailing_atr`, so the 15m forward gate is unchanged.
 - **Validation:** `.venv/bin/python -m pytest` -> 328 passed / 0 failed;
   `.venv/bin/python -m compileall -q hlbot` -> exit 0.
+
+## Ops follow-up (2026-12-19)
+
+Run after M2 landed (`774d6cb`).
+
+- **Scheduled review loop (done).** The Dec-18 loop (`auto_jxwdqykhdne`) is no
+  longer present in any project, so it was recreated as
+  `auto_t0rwyhs7g74` ("Gated 15m paper review (daily)", local, 09:00
+  America/Los_Angeles, `uncensored/deepseek-v4-1-flash-1214-uncensored`). It
+  reviews `data/paper-sol-llm-15m-gated/` with
+  `hlbot review --config data/config.paper-llm-15m-gated.toml` and checks the
+  `com.hlbot.paper-llm-15m` launchd job; it does not change config or `KILL`.
+  First run: next 09:00 local.
+- **Heartbeat launchd job (done).** `~/Library/LaunchAgents/com.hlbot.heartbeat.plist`
+  installed from `deploy/com.hlbot.heartbeat.plist.template` (direct venv
+  interpreter, `hlbot.cli heartbeat --data-dir data/live3`, logs to
+  `~/Library/Logs/hlbot/`),
+  bootstrapped and enabled. `launchctl kickstart` ran it: `runs = 2`, last exit
+  code **0**, log `ok: status 5s old`. The old exit 78 does not reproduce with
+  the template's direct-interpreter invocation.
+- **Rollback drill (done, read-only).** Previous release `b57aa8c` run from a
+  detached worktree: `doctor --live` reached mainnet, key loaded, signing
+  accepted for the unified account (`0x714f7FB06D3FC4a3C1f1e624D48B042DfeAD1a95`),
+  37.65 spot USDC collateral, no positions, no open orders. Nothing was sent to
+  the exchange; `data/live3/KILL` stayed. Procedure documented in `README.md`
+  under "Rollback".
+- **OPS-8 funded testnet pass (blocked on funding).** `doctor --live` against
+  `data/config.testnet.toml` and `keys/testnet.key` passes (testnet reachable,
+  BTC mid 46169.00, key signs for `0x1B95330Cd6F77ad5DC460714bc9C8FfADB555005`),
+  but that account has **0.0 perp equity and 0 spot USDC**. The Hyperliquid
+  testnet faucet is UI-driven and pays the connected browser wallet
+  (`0x714f...1a95`, the mainnet unified account), not the testnet key's address.
+  Funding needs the operator to claim at the faucet tab left open
+  (`https://app.hyperliquid-testnet.xyz/drip`) and send mock USDC to
+  `0x1B95...55005`, or connect that wallet. Entry/stop-out remains to be run
+  once funded.
+- **No formal review / no branch protection.** Private free plan returns 403 for
+  protection and ruleset APIs; approvals remain a manual gate.
 
