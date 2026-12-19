@@ -17,6 +17,7 @@ tokens, and so a position change cannot re-bill the same bar.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -238,7 +239,9 @@ class LlmStrategy:
         # outcomes. Cached candle re-evaluations cost nothing and are not
         # logged twice.
         self.cost_path: Path | None = None
-        # Optional disk cache of raw replies for offline replay (keyed by ts).
+        # Optional disk cache of raw replies for offline replay. Lookups match
+        # candle timestamp plus a hash of coin, interval, model and prompt, so
+        # a different coin or prompt cannot reuse another run's reply.
         self.reply_cache_path: Path | None = None
         self.cost = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
                      "est_usd": 0.0, "day": "", "day_est_usd": 0.0}
@@ -317,17 +320,29 @@ class LlmStrategy:
         self._record(latest.ts, signal)
         return signal
 
+    def _reply_cache_key(self, prompt: str) -> str:
+        """Hash the inputs that make two cached replies interchangeable."""
+        material = "\n".join((
+            self.cfg.coin,
+            self.cfg.interval,
+            self.cfg.llm_model,
+            prompt,
+        ))
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
     def _complete(self, candle_ts: int, candles: Sequence[Candle]) -> str:
         """Return a model reply, preferring an on-disk replay cache when set."""
-        cached = self._read_reply_cache(candle_ts)
+        prompt = self._user_prompt(candles)
+        key = self._reply_cache_key(prompt)
+        cached = self._read_reply_cache(candle_ts, key)
         if cached is not None:
             self.client.last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
             return cached
-        reply = self.client.complete(self._user_prompt(candles))
-        self._write_reply_cache(candle_ts, reply)
+        reply = self.client.complete(prompt)
+        self._write_reply_cache(candle_ts, key, reply)
         return reply
 
-    def _read_reply_cache(self, candle_ts: int) -> str | None:
+    def _read_reply_cache(self, candle_ts: int, key: str) -> str | None:
         if not self.reply_cache_path or not self.reply_cache_path.is_file():
             return None
         try:
@@ -336,19 +351,23 @@ class LlmStrategy:
                     if not line.strip():
                         continue
                     row = json.loads(line)
-                    if int(row.get("candle_ts", -1)) == candle_ts and isinstance(row.get("reply"), str):
+                    if (int(row.get("candle_ts", -1)) == candle_ts
+                            and row.get("key") == key
+                            and isinstance(row.get("reply"), str)):
                         return row["reply"]
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             return None
         return None
 
-    def _write_reply_cache(self, candle_ts: int, reply: str) -> None:
+    def _write_reply_cache(self, candle_ts: int, key: str, reply: str) -> None:
         if not self.reply_cache_path:
             return
         try:
             self.reply_cache_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.reply_cache_path, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps({"candle_ts": candle_ts, "reply": reply}) + "\n")
+                handle.write(json.dumps({
+                    "candle_ts": candle_ts, "key": key, "reply": reply,
+                }) + "\n")
         except OSError as exc:
             if self.log:
                 self.log(f"warn: llm reply cache write failed: {exc}")
