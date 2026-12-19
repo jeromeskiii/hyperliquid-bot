@@ -22,12 +22,16 @@ pull request.
 - Live-trading changes state which path was exercised: fake exchange (`LOCAL`),
   testnet, or funded mainnet (`LIVE`). Overclaiming is worse than a gap.
 
-## Enforcement status (2026-12)
+## Enforcement status (2026-12-19)
 
-Server-side branch protection and rulesets are **not available on the private
-free plan** (403 "Upgrade to GitHub Pro or make this repository public"). Until
-that changes, the rules above are manual. When either the repo goes public or the
-account upgrades, enable a ruleset on `main` requiring:
+The repository is public and the `protect-main` ruleset (id 29990318) is active
+on `main`:
 
-- the `test (3.11)` and `test (3.13)` checks (strict),
-- one approving review for non-trivial changes.
+- no deletion and no force-push,
+- changes land through a pull request merged by rebase only,
+- `test (3.11)` and `test (3.13)` must pass on the latest `main` (strict).
+
+One approving review for non-trivial changes is still a **manual rule**: the
+ruleset sets required approvals to 0 because the single maintainer account
+cannot approve its own PRs. Add a second reviewer (or raise the required count
+to 1) if that changes.
