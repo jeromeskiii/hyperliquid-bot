@@ -609,9 +609,24 @@ Implemented (1-4 of the agreed plan):
   forward trades print PF > 1.3, positive expectancy, max DD < 10% net of
   fees and tokens, then a funded testnet pass (`OPS-8`) on the release SHA.
 
-Tests: full suite green locally (new coverage: LlmUnavailable escape/no-cache,
-regime gate applies to non-paper brokers, no-LLM-while-held + no reverse by
-default in engine and backtest, live-mode gate validation, floor range incl. 0).
+Validation for the rebased code commit `13cd32d` (LOCAL, mocked/fake
+integrations; no testnet or funded-mainnet run):
+
+```sh
+.venv/bin/python -m pytest tests/test_llm.py tests/test_llm_replay.py tests/test_engine.py tests/test_backtest.py tests/test_regime_gates.py tests/test_paper_gates.py -q
+.venv/bin/python -m pytest -q
+git diff origin/main...HEAD --check
+```
+
+- Targeted: **157 passed / 0 failed**
+- Full suite: **326 passed / 0 failed**
+- Diff check: exit 0
+- GitHub Actions on PR #15, code commit `13cd32d`: `test (3.11)` pass,
+  `test (3.13)` pass ([run 50470251490](https://github.com/jeromeskiii/hyperliquid-bot/actions/runs/50470251490)).
+
+New coverage includes `LlmUnavailable` escape/no-cache, the regime gate on
+non-paper brokers, no LLM call while held and no reverse by default in engine
+and backtest, live-mode gate validation, and confidence floor range including 0.
 
 Not done from the plan: (5) long-bias audit, (6) is the forward gate above;
 maker entries deferred as stated.
