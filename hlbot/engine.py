@@ -15,7 +15,7 @@ from .broker import BrokerError, LiveBroker, PaperBroker
 from .config import Config
 from .models import Candle, ExitReason, Fill, Position, Side
 from .risk import Guard, size_position, utc_day
-from .indicators import atr
+from .indicators import WilderAtr
 from .state import StateStore
 from .strategy import EmaAtrStrategy, paper_entry_gate, paper_regime_block
 
@@ -389,6 +389,9 @@ class Engine:
         if not candles:
             self.write_status(blocked, mark, "no candles")
             return "no-candles"
+        # Advance the trail ATR on every closed bar, flat or held, so its seed
+        # and Wilder smoothing are continuous like the backtester's history.
+        trail = self._trail_atrs(candles) if self.cfg.paper_trailing_atr else {}
         latest = candles[-1]
         previous_last = self.state.last_candle_ts
         is_new = latest.ts > previous_last
@@ -402,7 +405,6 @@ class Engine:
             funding_by_ts: dict[int, float] = {}
             if isinstance(self.broker, PaperBroker) and unseen:
                 funding_by_ts = self._paper_funding_rates(unseen, interval_ms)
-            trail = self._trail_atrs(candles) if self.cfg.paper_trailing_atr else {}
             for candle in (unseen or [latest]):
                 fresh = candle.ts > previous_last
                 funding = funding_by_ts.get(candle.ts) if fresh else None
@@ -502,8 +504,45 @@ class Engine:
         return "hold"
 
     def _trail_atrs(self, candles: list[Candle]) -> dict[int, float]:
-        values = atr(candles, self.cfg.atr_period)
-        return {c.ts: v for c, v in zip(candles, values, strict=True) if v}
+        """Trail ATR for bars not yet seen; persisted so restarts keep parity."""
+        tracker = self._trail_atr()
+        values: dict[int, float] = {}
+        fed = False
+        for candle in candles:
+            if tracker.last_ts is not None and candle.ts <= tracker.last_ts:
+                continue
+            value = tracker.update(candle)
+            fed = True
+            if value:
+                values[candle.ts] = value
+        if fed:
+            self._save_trail_atr(tracker)
+        return values
+
+    def _trail_atr(self) -> WilderAtr:
+        tracker = getattr(self, "_atr_tracker", None)
+        if tracker is not None and tracker.period == self.cfg.atr_period:
+            return tracker
+        tracker = WilderAtr(self.cfg.atr_period)
+        try:
+            raw = json.loads(self.trail_atr_path.read_text(encoding="utf-8"))
+            if raw.get("period") == self.cfg.atr_period:
+                tracker = WilderAtr.from_dict(raw)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        self._atr_tracker = tracker
+        return tracker
+
+    def _save_trail_atr(self, tracker: WilderAtr) -> None:
+        path = self.trail_atr_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(tracker.to_dict()) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+    @property
+    def trail_atr_path(self) -> Path:
+        return self.data_dir / "trail_atr.json"
 
     def _paper_funding_rates(self, candles: list[Candle], interval_ms: int) -> dict[int, float]:
         """Map historical hourly funding to each replayed paper candle.

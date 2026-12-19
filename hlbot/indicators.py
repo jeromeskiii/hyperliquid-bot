@@ -77,6 +77,55 @@ def atr(candles: Sequence[Candle], period: int) -> list[float | None]:
     return out
 
 
+class WilderAtr:
+    """Streaming Wilder ATR, value-for-value equal to atr() over one series.
+
+    The engine only ever sees a sliding fetch window, so re-seeding from that
+    window on every poll makes a bar's ATR depend on where the window happens
+    to start (M2). Keeping the seed and the smoothing across polls gives the
+    same value the backtester reads from its continuous history.
+    """
+
+    def __init__(self, period: int) -> None:
+        if period < 1:
+            raise ValueError("period must be >= 1")
+        self.period = period
+        self.prev_close: float | None = None
+        self.ranges: list[float] = []
+        self.value: float | None = None
+        self.last_ts: int | None = None
+
+    def update(self, candle: Candle) -> float | None:
+        if self.prev_close is not None:
+            tr = max(candle.high - candle.low,
+                     abs(candle.high - self.prev_close),
+                     abs(candle.low - self.prev_close))
+            if self.value is None:
+                self.ranges.append(tr)
+                if len(self.ranges) >= self.period:
+                    self.value = sum(self.ranges[: self.period]) / self.period
+                    self.ranges = self.ranges[: self.period]
+            else:
+                self.value = (self.value * (self.period - 1) + tr) / self.period
+        self.prev_close = candle.close
+        self.last_ts = candle.ts
+        return self.value
+
+    def to_dict(self) -> dict:
+        return {"period": self.period, "prev_close": self.prev_close,
+                "ranges": list(self.ranges), "value": self.value,
+                "last_ts": self.last_ts}
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "WilderAtr":
+        tracker = cls(int(raw["period"]))
+        tracker.prev_close = raw.get("prev_close")
+        tracker.ranges = [float(r) for r in raw.get("ranges", [])]
+        tracker.value = raw.get("value")
+        tracker.last_ts = raw.get("last_ts")
+        return tracker
+
+
 def htf_trend(candles: Sequence[Candle], multiple: int, period: int) -> tuple[float, float, float] | None:
     """(htf close, htf EMA, EMA change over the last HTF bar) from base candles.
 

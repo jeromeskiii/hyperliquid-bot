@@ -220,7 +220,9 @@ entry slots are persisted before opening, and uncertain accounting blocks new
 entries. Reservations may conservatively count failed opens. The limit does
 not block existing-position exits. A legacy state without a same-day count
 blocks entries until the next UTC day; if its accounting date is also missing,
-operator investigation is needed instead of guessing.
+operator investigation is needed instead of guessing. The paper trailing ATR
+is streamed and persisted (`data/<run>/trail_atr.json`), so it matches the
+backtester's Wilder ATR and survives restarts without re-seeding.
 
 For offline Python backtest experiments only, `Backtester(..., trailing_atr=3)`
 ratchets a stop from each closed candle's close and ATR, effective on the next
