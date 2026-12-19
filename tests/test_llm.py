@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from hlbot.config import Config, ConfigError, validate
@@ -170,6 +172,74 @@ def test_cache_key_is_candle_timestamp_alone():
     strategy.evaluate(candles)
     assert len(client.prompts) == 1
     assert "holding" not in client.prompts[0]
+
+
+def test_disk_cache_hits_same_coin_and_prompt(tmp_path):
+    cache = tmp_path / "replies.jsonl"
+    candles = candles_from([100.0] * 40)
+    first, client = make_strategy('{"side": "long", "confidence": 0.9, "thesis": "up"}',
+                                  coin="SOL")
+    first.reply_cache_path = cache
+    assert first.evaluate(candles).side is Side.LONG
+    assert len(client.prompts) == 1
+
+    second, other = make_strategy('{"side": "short", "confidence": 0.9, "thesis": "down"}',
+                                  coin="SOL")
+    second.reply_cache_path = cache
+    signal = second.evaluate(candles)
+    assert signal.side is Side.LONG
+    assert "up" in signal.reason
+    assert other.prompts == []
+
+
+def test_disk_cache_misses_when_coin_changes(tmp_path):
+    cache = tmp_path / "replies.jsonl"
+    candles = candles_from([100.0] * 40)
+    first, _ = make_strategy('{"side": "long", "confidence": 0.9, "thesis": "sol"}',
+                             coin="SOL")
+    first.reply_cache_path = cache
+    first.evaluate(candles)
+
+    second, client = make_strategy('{"side": "short", "confidence": 0.9, "thesis": "btc"}',
+                                   coin="BTC")
+    second.reply_cache_path = cache
+    signal = second.evaluate(candles)
+    assert signal.side is Side.SHORT
+    assert len(client.prompts) == 1
+    assert "Coin: BTC" in client.prompts[0]
+
+
+def test_disk_cache_misses_when_prompt_config_changes(tmp_path):
+    cache = tmp_path / "replies.jsonl"
+    candles = candles_from([100.0] * 40)
+    first, _ = make_strategy('{"side": "long", "confidence": 0.9, "thesis": "two-r"}',
+                             coin="SOL", take_profit_r=2.0)
+    first.reply_cache_path = cache
+    first.evaluate(candles)
+
+    second, client = make_strategy('{"side": "short", "confidence": 0.9, "thesis": "three-r"}',
+                                   coin="SOL", take_profit_r=3.0)
+    second.reply_cache_path = cache
+    signal = second.evaluate(candles)
+    assert signal.side is Side.SHORT
+    assert len(client.prompts) == 1
+    assert "take-profit: 3.0 R" in client.prompts[0]
+
+
+def test_legacy_disk_cache_without_key_is_ignored(tmp_path):
+    cache = tmp_path / "replies.jsonl"
+    candles = candles_from([100.0] * 40)
+    cache.write_text(json.dumps({
+        "candle_ts": candles[-1].ts,
+        "reply": '{"side":"long","confidence":0.9,"thesis":"stale"}',
+    }) + "\n", encoding="utf-8")
+    strategy, client = make_strategy(
+        '{"side": "none", "confidence": 0.4, "thesis": "fresh"}', coin="SOL")
+    strategy.reply_cache_path = cache
+    signal = strategy.evaluate(candles)
+    assert signal.side is None
+    assert "fresh" in signal.reason
+    assert len(client.prompts) == 1
 
 
 def test_hold_decisions_are_logged():

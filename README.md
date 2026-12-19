@@ -225,7 +225,9 @@ once the running estimate reaches the cap; stops and take-profits still fire.
 While flat and entries are blocked (KILL / daily loss / cooldown), the engine
 does not call the LLM at all. Offline validation uses
 `hlbot llm-replay` (disk-cached replies, fees + token costs, non-overlapping
-windows and walk-forward OOS) and `tools/llm_experiment_ladder.py`.
+windows and walk-forward OOS) and `tools/llm_experiment_ladder.py`. Replay
+cache hits require the same coin, interval, model and exact prompt; older
+rows keyed only by candle timestamp are ignored and must be paid for again.
 
 ## Backtest
 

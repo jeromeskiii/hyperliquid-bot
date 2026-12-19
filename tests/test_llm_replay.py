@@ -83,6 +83,39 @@ def test_replay_uses_disk_cache_on_rerun(tmp_path):
     assert payload["model"] == options.llm_model
 
 
+def test_replay_cache_misses_for_a_different_coin(tmp_path):
+    # Candle timestamps sit on a global grid, so SOL and BTC bars share ts.
+    # A BTC replay must not reuse SOL's replies just because those stamps match.
+    series = candles(80)
+    cache = tmp_path / "cache"
+    sol = cfg(coin="SOL")
+    first = run_replay(sol, series, 2, ScriptedClient(
+        '{"side":"long","confidence":0.9,"thesis":"sol"}'), cache,
+                       n_windows=2, walk_forward=False)
+    assert sum(w.live_calls for w in first.windows) > 0
+    btc_client = ScriptedClient('{"side":"short","confidence":0.9,"thesis":"btc"}')
+    btc = run_replay(cfg(coin="BTC"), series, 2, btc_client, cache,
+                     n_windows=2, walk_forward=False)
+    assert sum(w.live_calls for w in btc.windows) > 0
+    assert btc_client.calls > 0
+
+
+def test_replay_cache_misses_when_prompt_config_changes(tmp_path):
+    # stop_atr and take_profit_r are written into the prompt. Changing either
+    # is a different question to the model, so the old reply must not match.
+    series = candles(80)
+    cache = tmp_path / "cache"
+    first = run_replay(cfg(take_profit_r=2.0, stop_atr=2.0), series, 2,
+                       ScriptedClient('{"side":"long","confidence":0.9,"thesis":"up"}'),
+                       cache, n_windows=2, walk_forward=False)
+    assert sum(w.live_calls for w in first.windows) > 0
+    changed = ScriptedClient('{"side":"short","confidence":0.9,"thesis":"down"}')
+    again = run_replay(cfg(take_profit_r=3.0, stop_atr=3.0), series, 2,
+                       changed, cache, n_windows=2, walk_forward=False)
+    assert sum(w.live_calls for w in again.windows) > 0
+    assert changed.calls > 0
+
+
 def test_empirical_floor_keeps_only_when_predictive():
     rows = [{"confidence": 0.7, "won": True} for _ in range(8)]
     rows += [{"confidence": 0.4, "won": False} for _ in range(8)]
