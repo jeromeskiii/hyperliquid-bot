@@ -4,7 +4,7 @@ import pytest
 
 from hlbot.backtest import Backtester
 from hlbot.config import Config, ConfigError, validate
-from hlbot.indicators import htf_trend
+from hlbot.indicators import atr, htf_trend
 from hlbot.llm import LlmStrategy
 from hlbot.models import Candle, Side, Signal
 from hlbot.risk import utc_day
@@ -77,6 +77,123 @@ def test_trailing_stop_ratchets_after_the_bar_and_never_loosens(tmp_path):
     info.last_ts += INTERVAL_MS["15m"]
     engine.step(now + 2 * INTERVAL_MS["15m"])
     assert pos.stop == tightened
+
+
+class SeriesInfo:
+    """Serves a growing candle series the way the exchange pages history."""
+
+    def __init__(self, series):
+        self.series = series
+        self.current = series[0].close
+
+    def candles(self, coin, interval, start, end):
+        visible = [c for c in self.series if start <= c.ts < end]
+        if visible:
+            self.current = visible[-1].close
+        return visible
+
+    def mid(self, coin):
+        return self.current
+
+    def spread_bps(self, coin):
+        return 1.0
+
+    def funding(self, coin):
+        return 0.0
+
+
+def wide_ranges(n=80):
+    """Alternating wide/narrow ranges so a window seed drifts off the true ATR."""
+    step = INTERVAL_MS["15m"]
+    base = 1_800_000_000_000
+    series, price = [], 100.0
+    for i in range(n):
+        wick = 3.0 if i % 7 < 3 else 0.2
+        price += 0.5
+        series.append(Candle(base + i * step, price, price + wick, price - wick, price))
+    return series
+
+
+class OneShotStrategy:
+    """Opens one long with a wide stop, then holds; exits belong to the stop."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def warmup(self):
+        return 2
+
+    def evaluate(self, candles):
+        self.calls += 1
+        if self.calls == 1:
+            return Signal(Side.LONG, "once", 10.0)
+        return Signal(None, "hold", 10.0)
+
+
+def test_engine_trail_atr_matches_full_history_atr(tmp_path):
+    """M2: the paper trail uses the same Wilder ATR as the backtester, not a
+    fresh seed recomputed from each sliding fetch window."""
+    step = INTERVAL_MS["15m"]
+    period = 14
+    series = wide_ranges()
+    base = series[0].ts
+    engine, _, _ = build(tmp_path, base + step, paper_trailing_atr=1.0,
+                         take_profit_r=0, atr_period=period)
+    engine.info = SeriesInfo(series)
+    engine.strategy = OneShotStrategy()
+    engine.store.path.parent.mkdir(parents=True, exist_ok=True)
+    engine.store.save(engine.state)
+    full_atr = atr(series, period)
+
+    stops = {}
+    for j, candle in enumerate(series):
+        engine.step(candle.ts + step)
+        pos = engine.state.position
+        if pos is None:
+            break
+        if not stops:
+            stops[candle.ts] = pos.stop
+            continue
+        expected = stops[series[j - 1].ts]
+        if full_atr[j] is not None:
+            expected = max(expected, candle.close - 1.0 * full_atr[j])
+        assert pos.stop == pytest.approx(expected), f"bar {j}"
+        stops[candle.ts] = pos.stop
+    assert len(stops) > 40
+    assert stops[series[len(stops) - 1].ts] > stops[next(iter(stops))]
+
+
+def test_engine_trail_atr_survives_restart(tmp_path):
+    """A restart must not reseed the trail ATR from the new fetch window."""
+    step = INTERVAL_MS["15m"]
+    period = 14
+    series = wide_ranges()
+    base = series[0].ts
+    full_atr = atr(series, period)
+    engine, _, _ = build(tmp_path, base + step, paper_trailing_atr=1.0,
+                         take_profit_r=0, atr_period=period)
+    engine.info = SeriesInfo(series)
+    engine.strategy = OneShotStrategy()
+    engine.store.path.parent.mkdir(parents=True, exist_ok=True)
+    engine.store.save(engine.state)
+    split = len(series) - 8
+    for j in range(split):
+        engine.step(series[j].ts + step)
+    assert engine.state.position is not None
+
+    restarted, _, _ = build(tmp_path, series[split - 1].ts + step,
+                            paper_trailing_atr=1.0, take_profit_r=0,
+                            atr_period=period)
+    restarted.info = SeriesInfo(series)
+    restarted.strategy = OneShotStrategy()
+    stopped = restarted.state.position.stop
+    for j in range(split, len(series)):
+        restarted.step(series[j].ts + step)
+        pos = restarted.state.position
+        assert pos is not None, f"bar {j}"
+        expected = max(stopped, series[j].close - 1.0 * full_atr[j])
+        assert pos.stop == pytest.approx(expected), f"bar {j}"
+        stopped = pos.stop
 
 
 class CountingStrategy:

@@ -687,9 +687,8 @@ restate or revise that experiment's numbers.
 
 ## Outstanding work
 
-- **M2 (paper trailing-stop ATR, deferred):** `_trail_atrs` uses Wilder ATR
-  over the fetched window, while `Backtester` seeds from full history. Paper
-  only; needs a parity test before any engine change.
+- No open code deferrals. M2 is fixed below; the remaining items are
+  operational (review path, heartbeat exit 78, funded testnet pass OPS-8).
 
 ## Workspace cleanup (M1, 2026-12-19)
 
@@ -699,3 +698,24 @@ restate or revise that experiment's numbers.
   `data/llm-experiment-adx-only/`, and the earlier ladder/replay artifacts.
   Those files are experiment evidence. The gated cache rows are now stale
   under the new key and are retained as history, not as reusable replies.
+
+## M2 (paper trailing-stop ATR parity, 2026-12-19)
+
+- **Cause:** `Engine._trail_atrs` called `atr(candles, period)` on each
+  fetched window, re-seeding Wilder ATR from wherever that window started.
+  A bar's trail ATR therefore changed as the window slid, and did not match
+  the `Backtester`, which seeds once over its continuous history.
+- **Fix:** `hlbot/indicators.py` gains a streaming `WilderAtr` (same seed and
+  smoothing rule as `atr()`, value-for-value equal on one series). The engine
+  advances it on every closed bar, flat or held, and persists it to
+  `data/<run>/trail_atr.json`, so a restart resumes instead of re-seeding.
+  Config still gates the feature (`paper_trailing_atr > 0`); paper only.
+- **Tests:** two new tests in `tests/test_regime_gates.py` fail on the old
+  code and pass now. One ratchets a held paper position bar by bar and
+  asserts the stop equals `max(previous, close - k * atr(full_series, period)[j])`;
+  the other restarts the engine mid-position and asserts the same.
+- **Effect on running experiments:** none. `data/config.paper-llm-15m-gated.toml`
+  does not set `paper_trailing_atr`, so the 15m forward gate is unchanged.
+- **Validation:** `.venv/bin/python -m pytest` -> 328 passed / 0 failed;
+  `.venv/bin/python -m compileall -q hlbot` -> exit 0.
+
