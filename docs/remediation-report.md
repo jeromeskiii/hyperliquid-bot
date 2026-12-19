@@ -117,7 +117,8 @@ the intended strategy; paper-equity choice delegated). Fixed on branch
 - **Impact:** A key or permission change between now and a live restart is unverified against testnet.
 - **Root cause:** Six mainnet fills exercised order/stop paths, so the testnet week was skipped; the user rated it low priority.
 - **Recommended remediation:** None this batch; the procedure remains documented in the README.
-- **Acceptance criteria (when done):** fresh-key funded testnet entry + stop-out. **Open**.
+- **Acceptance criteria (when done):** fresh-key funded testnet entry + stop-out.
+  **Passed 2026-12-19** (see "Ops follow-up (2026-12-19)").
 - **Residual risk:** Prior verification is mainnet-only, current key only.
 
 ## Validation results (operations batch, branch `fix/llm-signal-guards` @ 3460768)
@@ -539,7 +540,7 @@ Commands executed:
 | GAP-002 | `test_load_fills_recovers_from_corrupt_parquet_cache`, `test_fetch_btc_daily_rv_recovers_from_corrupt_parquet_cache`, `test_fetch_funding_and_candles_recover_from_corrupt_parquet_cache` | **PASS** (all acceptance criteria met) |
 | GAP-004 | `test_ci_workflow_installs_analyzer_extra` + full suite 0 skipped | **PASS** (all acceptance criteria met) |
 | GAP-006 | `test_hl_info_retries_on_429_and_5xx_then_succeeds`, `test_load_fills_pagination_twap_merge_dedupe_and_max_trades_cap`, `test_account_and_portfolio_parsing`, `test_reconstruct_episodes_flip_inferred_and_open`, `test_skill_regime_and_entry_timing_math`, `test_run_end_to_end_offline_generates_report_metrics_and_chart`, `test_cli_analyze_error_paths_and_missing_deps` | **PASS** (all acceptance criteria met) |
-| GAP-007 | Funded testnet pass (`OPS-8`), rollback drill, heartbeat launchd job | **BLOCKED** (external ops prerequisite) |
+| GAP-007 | Funded testnet pass (`OPS-8`), rollback drill, heartbeat launchd job | **DONE 2026-12-19** (see Ops follow-up) |
 
 ## Outstanding work (out of scope)
 
@@ -744,16 +745,24 @@ Run after M2 landed (`774d6cb`).
   37.65 spot USDC collateral, no positions, no open orders. Nothing was sent to
   the exchange; `data/live3/KILL` stayed. Procedure documented in `README.md`
   under "Rollback".
-- **OPS-8 funded testnet pass (blocked on funding).** `doctor --live` against
-  `data/config.testnet.toml` and `keys/testnet.key` passes (testnet reachable,
-  BTC mid 46169.00, key signs for `0x1B95330Cd6F77ad5DC460714bc9C8FfADB555005`),
-  but that account has **0.0 perp equity and 0 spot USDC**. The Hyperliquid
-  testnet faucet is UI-driven and pays the connected browser wallet
-  (`0x714f...1a95`, the mainnet unified account), not the testnet key's address.
-  Funding needs the operator to claim at the faucet tab left open
-  (`https://app.hyperliquid-testnet.xyz/drip`) and send mock USDC to
-  `0x1B95...55005`, or connect that wallet. Entry/stop-out remains to be run
-  once funded.
+- **OPS-8 funded testnet pass (done).** Funded `0x1B95330Cd6F77ad5DC460714bc9C8FfADB555005`
+  (`keys/testnet.key`): the Hyperliquid testnet faucet pays the connected
+  wallet, so 20 mock USDC were sent from the funded `0x714f...1a95` account via
+  the testnet app (MetaMask signed) and 19 moved spot -> perp with
+  `hlbot transfer`. Funding history before the send: that account had 0.0 perp
+  equity and 0 spot USDC. Pass on release `f03aad2` with a drill-only config
+  (`data/config.testnet-drill.toml`, gitignored: 1m, EMA 2/3, no trend filter,
+  `stop_atr=0.05`, `take_profit_r=0`, `max_spread_bps=50` because testnet BTC
+  spread was ~7bps) so entry and stop-out happened in minutes instead of
+  waiting for a 15m EMA 12/48 cross:
+  - `2026-12-19T15:41:06Z` opened long 0.00061 BTC @ 46667.00, stop 46664.96
+    (reason `ema-cross-up`), entry fee 0.0128.
+  - `2026-12-19T15:41:13Z` exchange stop-out filled @ 46625.00, reason `stop`,
+    pnl -0.0384, fee 0.0128; engine saw `exchange-close`, equity 18.95.
+  - After: `doctor --live` shows no positions, 0 open orders, 18.95 perp equity
+    (1.00 USDC left on spot).
+  - `data/testnet/` keeps the state. The drill verifies the key, order, stop
+    trigger and accounting path on testnet; it is not a strategy result.
 - **No formal review / no branch protection.** Private free plan returns 403 for
   protection and ruleset APIs; approvals remain a manual gate.
 
