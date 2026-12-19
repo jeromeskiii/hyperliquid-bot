@@ -571,3 +571,72 @@ Commands executed:
   `data/llm-replay-cache/` and `data/llm-experiment-ladder/` (replay
   reproducibility), `data/live3/KILL` (active live halt guard), `reports/`,
   `config.toml`, `keys/`, and `.venv/`.
+
+---
+
+# Replay-cache key follow-up (2026-12-19)
+
+Source: code review after the gated LLM replay. Scope: Medium finding **M1**.
+MED-8 above is left as written; at that time replies were stored by
+`candle_ts` only.
+
+## M1 — Replay cache key ignores coin and prompt
+
+- **Severity:** Medium
+- **Affected:** `hlbot/llm.py` (`LlmStrategy` disk reply cache),
+  `hlbot/llm_replay.py`, `hlbot llm-replay`, `tools/llm_experiment_ladder.py`
+- **Impact:** A later replay of another coin, or of the same coin after a
+  prompt-changing config edit, could reuse the wrong cached reply for a shared
+  candle timestamp. Results could look trustworthy and cost nothing while being
+  wrong. Live trading is unaffected: `reply_cache_path` is set only by the
+  replay tool.
+- **Root cause:** The cache file was named `{model}-{interval}.jsonl` and
+  lookups matched `candle_ts` alone. Coin, interval, model and prompt were not
+  part of the row key. Candle timestamps sit on a global grid, so they collide
+  across coins.
+- **Recommended remediation:** Key each cached reply by `candle_ts` plus a
+  SHA-256 of coin, interval, model and the exact user prompt. Ignore legacy
+  rows that have no key. Add tests that a different coin or prompt misses, that
+  an identical rerun still hits, and that unkeyed rows are not reused.
+- **Acceptance criteria:** `tests/test_llm.py` covers same-prompt hit, coin
+  miss, prompt-config miss, and legacy miss.
+  `tests/test_llm_replay.py` covers BTC-after-SOL and a changed
+  `take_profit_r`/`stop_atr` replay in one cache dir.
+- **Residual risk:** First pass still spends. Old local cache files under
+  `data/llm-replay-cache*` have no key field, so the next replay of those
+  windows pays again. Temperature and other request fields that are not in the
+  prompt are not part of the key.
+
+## Validation results (M1, branch `fix/replay-cache-key`)
+
+Commands executed after rebasing the branch onto `origin/main` (`8568a9d`):
+
+```sh
+.venv/bin/python -m pytest tests/test_llm.py tests/test_llm_replay.py
+.venv/bin/python -m pytest
+.venv/bin/python -m compileall -q hlbot
+```
+
+- Targeted: **69 passed / 0 failed**
+- Full suite: **322 passed / 0 failed**
+- compileall: exit 0
+- GitHub Actions on PR #14 (`673217b`): `test (3.11)` pass, `test (3.13)` pass
+
+The earlier ADX-only replay (zero trades, cached replies) is unchanged by this
+record. Those replies were keyed only by timestamp; this document does not
+restate or revise that experiment's numbers.
+
+## Outstanding work
+
+- **M2 (paper trailing-stop ATR, deferred):** `_trail_atrs` uses Wilder ATR
+  over the fetched window, while `Backtester` seeds from full history. Paper
+  only; needs a parity test before any engine change.
+
+## Workspace cleanup (M1, 2026-12-19)
+
+- **Removed:** temporary PR body `/tmp/hlbot-m1-pr-body.md` and the throwaway
+  cherry-pick branch `tmp-m1-pr-check`.
+- **Kept:** `data/llm-replay-cache/`, `data/llm-replay-cache-gated/`,
+  `data/llm-experiment-adx-only/`, and the earlier ladder/replay artifacts.
+  Those files are experiment evidence. The gated cache rows are now stale
+  under the new key and are retained as history, not as reusable replies.
