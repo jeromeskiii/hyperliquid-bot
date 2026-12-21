@@ -43,7 +43,9 @@ SYSTEM_PROMPT = (
     '{"side": "long"|"short"|"none", "confidence": <float 0..1>, "thesis": "<one sentence>"}. '
     "Assess the evidence objectively and choose long, short, or none. "
     "confidence is your estimated probability that price hits the take-profit "
-    "target before the stop if that side were entered now."
+    "target before the stop if that side were entered now. "
+    "Use any recent trade history as evidence: favor setups that worked and "
+    "avoid repeating ones that lost, but treat a small sample as weak evidence."
 )
 
 
@@ -245,6 +247,9 @@ class LlmStrategy:
         # an opposite proposal to close a long without opening a short. It is
         # never written into the prompt.
         self.position_side = position_side
+        # Closed round trips supplied by the engine before each decision; the
+        # prompt shows the recent ones as trade feedback.
+        self.trade_history: list[dict] = []
         # The engine sets this so every decision (including holds and errors)
         # reaches the run log, not just entries.
         self.log = None
@@ -290,11 +295,80 @@ class LlmStrategy:
                             f"({'above' if close > line else 'below'}, slope {direction})")
         tp = self.cfg.take_profit_r
         stop = self.cfg.stop_atr
+        history = self._history_section()
         return (f"Coin: {self.cfg.coin} on {self.cfg.interval} candles.\n"
                 f"Market data:\n{summary}\n\n"
-                f"Configured stop distance: {stop} ATR; take-profit: {tp} R "
+                + (f"{history}\n\n" if history else "")
+                + f"Configured stop distance: {stop} ATR; take-profit: {tp} R "
                 f"(R = stop distance). Most recent close: {latest.close:.6g}.\n"
                 f"Propose long, short, or none. confidence = P(hit TP before stop).")
+
+    def _decision_lookup(self, trades: Sequence[dict]) -> dict[tuple[int, str], dict]:
+        """Join closed trades to their entry proposals in llm_log.jsonl."""
+        path = getattr(self, "cost_path", None)
+        wanted = {(int(t["ts_open"]), t["side"]) for t in trades
+                  if t.get("entry") is not None}
+        if not path or not wanted:
+            return {}
+        out: dict[tuple[int, str], dict] = {}
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return out
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or rec.get("error"):
+                continue
+            key = (rec.get("candle_ts"), rec.get("side"))
+            if key in wanted:
+                out[key] = rec
+        return out
+
+    def _history_section(self) -> str:
+        """Recent closed trades + side stats for the prompt; empty when disabled."""
+        trades = list(getattr(self, "trade_history", []) or [])
+        limit = self.cfg.llm_history_trades
+        if not trades or limit <= 0:
+            return ""
+        shown = trades[-limit:]
+        decisions = self._decision_lookup(shown)
+
+        def stamp(ms: int) -> str:
+            return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(int(ms) / 1000))
+
+        lines = ["Recent closed trades (oldest first; net = USD after fees):"]
+        for t in shown:
+            entry = (f"{t['entry']:.6g}" if t.get("entry") is not None else "n/a")
+            row = (f"- {stamp(t['ts_open'])} -> {stamp(t['ts_close'])} {t['side']} "
+                   f"entry={entry} exit={t['exit']:.6g} reason={t['reason']} "
+                   f"net={t['net']:+.2f} USD")
+            rec = decisions.get((int(t.get("ts_open", 0)), t.get("side")))
+            if rec:
+                conf = rec.get("confidence")
+                if isinstance(conf, (int, float)):
+                    row += f" conf={float(conf):.2f}"
+                thesis = str(rec.get("thesis") or "").replace("\n", " ").strip()[:160]
+                if thesis:
+                    row += f' thesis="{thesis}"'
+            lines.append(row)
+
+        def tally(rows: list[dict]) -> tuple[int, int, float]:
+            wins = sum(1 for t in rows if t["net"] > 0)
+            losses = sum(1 for t in rows if t["net"] < 0)
+            return wins, losses, sum(t["net"] for t in rows)
+
+        wins, losses, net = tally(trades)
+        sides = []
+        for side in ("long", "short"):
+            w, l, n = tally([t for t in trades if t["side"] == side])
+            sides.append(f"{side} {w}W/{l}L net {n:+.2f}")
+        lines.append(
+            f"Record so far ({len(trades)} closed): {wins}W/{losses}L net {net:+.2f} USD | "
+            + "; ".join(sides) + ".")
+        return "\n".join(lines)
 
     def evaluate(self, candles: Sequence[Candle]) -> Signal:
         """Return the signal for the most recent closed candle."""
@@ -316,7 +390,7 @@ class LlmStrategy:
         try:
             reply = self._complete(latest.ts, candles)
             side, confidence, thesis = parse_decision(reply)
-            self._log_call(latest.ts, side.value if side else None, confidence, None)
+            self._log_call(latest.ts, side.value if side else None, confidence, None, thesis)
         except LlmUnavailable as error:
             # Every call fails the same way until the process restarts. Do not
             # cache a fake no-trade and keep the loop alive: exit non-zero.
@@ -398,7 +472,7 @@ class LlmStrategy:
             self.log(f"llm decision candle={candle_ts} {signal.reason}")
 
     def _log_call(self, candle_ts: int, side: str | None, confidence: float | None,
-                  error: str | None) -> None:
+                  error: str | None, thesis: str | None = None) -> None:
         """Price one API call: tokens, estimated cost, and the raw proposal.
 
         The proposal is recorded before the confidence floor or the
@@ -426,7 +500,8 @@ class LlmStrategy:
         if not self.cost_path:
             return
         record = {"ts": int(time.time() * 1000), "candle_ts": candle_ts, "side": side,
-                  "confidence": confidence, "in_tokens": pin, "out_tokens": pout,
+                  "confidence": confidence, "thesis": thesis,
+                  "in_tokens": pin, "out_tokens": pout,
                   "est_usd": round(est, 6), "error": error}
         try:
             with open(self.cost_path, "a", encoding="utf-8") as handle:

@@ -14,6 +14,7 @@ from .api import ApiError, InfoClient
 from .broker import BrokerError, LiveBroker, PaperBroker
 from .config import Config
 from .models import Candle, ExitReason, Fill, Position, Side
+from .review import pair_trades
 from .risk import Guard, size_position, utc_day
 from .indicators import WilderAtr
 from .state import StateStore
@@ -173,6 +174,10 @@ class Engine:
         if hasattr(self.strategy, "position_side"):
             self.strategy.position_side = (
                 self.state.position.side if self.state.position else None)
+        if hasattr(self.strategy, "trade_history"):
+            # Closed round trips from the persisted fills, so the LLM can see
+            # what its own recent decisions did and adjust its next proposal.
+            self.strategy.trade_history, _ = pair_trades(self.state.fills)
 
     def _daily_cap_reached(self, now_ms: int) -> bool:
         """Read-only twin of the reservation check; uncertain state defers to it."""

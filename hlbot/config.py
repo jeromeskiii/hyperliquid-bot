@@ -104,6 +104,10 @@ class Config:
     # running estimate reaches the cap, the engine skips further LLM calls
     # for that day (stops/TP still fire; no new proposals are bought).
     llm_daily_spend_cap_usd: float = 0.0
+    # Number of recent closed trades (with their outcomes, confidence and
+    # thesis) shown to the model so it can learn from its own record. 0 omits
+    # trade history from the prompt.
+    llm_history_trades: int = 10
 
     @property
     def base_url(self) -> str:
@@ -177,6 +181,7 @@ def validate(cfg: Config) -> Config:
     _check(cfg.llm_price_in_usd_per_mtok >= 0, "llm_price_in_usd_per_mtok must be >= 0")
     _check(cfg.llm_price_out_usd_per_mtok >= 0, "llm_price_out_usd_per_mtok must be >= 0")
     _check(cfg.llm_daily_spend_cap_usd >= 0, "llm_daily_spend_cap_usd must be >= 0")
+    _check(0 <= cfg.llm_history_trades <= 100, "llm_history_trades must be in [0, 100]")
     if cfg.strategy == "llm":
         _check(bool(re.fullmatch(r"https?://\S+", cfg.llm_base_url)),
                "llm_base_url must be an http(s) URL")

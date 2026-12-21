@@ -70,6 +70,12 @@ the calls), the ADX+breakout gate answered before any call is made, no calls
 while a position is held, reasoning-off Venice (`~$0.0003/call measured, was
 ~$0.001`), and the confidence floor disabled in favour of the gates.
 
+The model gets trade feedback: each new prompt shows its last
+`llm_history_trades` closed trades (default 10, `0` disables), with entry/exit,
+exit reason, net USD, and the entry proposal's confidence and thesis, plus
+long/short win-loss stats. `llm_log.jsonl` records the thesis next to each
+proposal. It learns in context from its stored fills, not by retraining weights.
+
 Paper-test
 the LLM mode before live: model signals are slower and less deterministic than
 the cross. `hlbot backtest` supports `strategy = "ema"` only and rejects LLM

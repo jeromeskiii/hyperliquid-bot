@@ -679,3 +679,60 @@ def test_daily_spend_cap_blocks_further_calls(tmp_path):
 def test_config_rejects_negative_spend_cap():
     with pytest.raises(ConfigError, match="llm_daily_spend_cap_usd"):
         validate(Config(llm_daily_spend_cap_usd=-1))
+
+
+def test_trade_history_is_rendered_with_outcomes_and_decisions(tmp_path):
+    strategy, client = make_cost_strategy(
+        '{"side": "long", "confidence": 0.8, "thesis": "again"}', tmp_path)
+    entry_ts = 2_340_000
+    (tmp_path / "llm_log.jsonl").write_text(json.dumps({
+        "candle_ts": entry_ts, "side": "short", "confidence": 0.61,
+        "thesis": "breakdown below range", "error": None}) + "\n", encoding="utf-8")
+    strategy.trade_history = [
+        {"ts_open": entry_ts, "ts_close": entry_ts + 300_000, "side": "short",
+         "entry": 100.0, "exit": 98.0, "reason": "take_profit", "net": 0.45},
+        {"ts_open": 1_000, "ts_close": 2_000, "side": "long",
+         "entry": 90.0, "exit": 89.0, "reason": "stop", "net": -0.25},
+    ]
+    strategy.evaluate(candles_from([100.0] * 40))
+    prompt = client.prompts[0]
+    assert "Recent closed trades" in prompt
+    assert ("short entry=100 exit=98 reason=take_profit net=+0.45 USD "
+            "conf=0.61 thesis=\"breakdown below range\"") in prompt
+    assert "long entry=90 exit=89 reason=stop net=-0.25 USD" in prompt
+    assert "Record so far (2 closed): 1W/1L net +0.20 USD" in prompt
+    assert "long 0W/1L net -0.25" in prompt
+    assert "short 1W/0L net +0.45" in prompt
+
+
+def test_trade_history_honors_limit_and_can_be_disabled(tmp_path):
+    trades = [{"ts_open": i * 60_000, "ts_close": i * 60_000 + 1_000,
+               "side": "long", "entry": 100.0 + i, "exit": 100.0 + i + 1,
+               "reason": "take_profit", "net": 0.1} for i in range(12)]
+    strategy, client = make_cost_strategy(
+        '{"side": "none", "confidence": 0.5}', tmp_path, llm_history_trades=2)
+    strategy.trade_history = trades
+    strategy.evaluate(candles_from([100.0] * 40))
+    prompt = client.prompts[0]
+    assert "Record so far (12 closed): 12W/0L" in prompt
+    assert prompt.count("- 1970-") == 2  # details limited to the newest two
+
+    off, off_client = make_cost_strategy(
+        '{"side": "none", "confidence": 0.5}', tmp_path, llm_history_trades=0)
+    off.trade_history = trades
+    off.evaluate(candles_from([100.0] * 40))
+    assert "Recent closed trades" not in off_client.prompts[0]
+
+
+def test_history_logged_thesis_is_kept(tmp_path):
+    strategy, _ = make_cost_strategy(
+        '{"side": "short", "confidence": 0.62, "thesis": "lower"}', tmp_path)
+    strategy.evaluate(candles_from([100.0] * 40))
+    assert read_log(tmp_path)[0]["thesis"] == "lower"
+
+
+def test_config_rejects_bad_history_limit():
+    with pytest.raises(ConfigError, match="llm_history_trades"):
+        validate(Config(llm_history_trades=-1))
+    with pytest.raises(ConfigError, match="llm_history_trades"):
+        validate(Config(llm_history_trades=101))

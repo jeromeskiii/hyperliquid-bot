@@ -63,6 +63,10 @@ llm_price_out_usd_per_mtok = 0.0
 # Soft daily estimated LLM spend cap (UTC). 0 disables. Engine skips further
 # LLM calls once the running estimate reaches the cap.
 llm_daily_spend_cap_usd = 0.0
+# Closed trades shown back to the model (outcome, exit reason, entry confidence
+# and thesis, long/short stats) so it can adapt from its own record.
+# 0 disables trade feedback. Default 10.
+llm_history_trades = 10
 
 # Entry gates and prompt context. They only read closed candles, so they work
 # in paper AND live; with strategy = "llm" the regime gate runs BEFORE the

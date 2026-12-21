@@ -63,3 +63,6 @@ llm_price_in_usd_per_mtok = 0.131519
 llm_price_out_usd_per_mtok = 0.591833
 # Soft daily estimated-spend cap; 0 disables. Engine skips further LLM calls.
 llm_daily_spend_cap_usd = 0.05
+# Closed trades shown back to the model (outcome, exit reason, confidence,
+# thesis, long/short stats) so it can adapt from its own record. 0 disables.
+llm_history_trades = 10
