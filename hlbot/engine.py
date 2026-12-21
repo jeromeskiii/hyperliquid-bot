@@ -17,6 +17,7 @@ from .models import Candle, ExitReason, Fill, Position, Side
 from .review import pair_trades
 from .risk import Guard, size_position, utc_day
 from .indicators import WilderAtr
+from .llm import LlmUnavailable
 from .state import StateStore
 from .strategy import EmaAtrStrategy, paper_entry_gate, paper_regime_block
 
@@ -96,6 +97,14 @@ class Engine:
         if isinstance(cost, dict):  # LLM strategy: what the calls have cost so far
             payload["llm_calls"] = int(cost.get("calls", 0))
             payload["llm_est_usd"] = round(float(cost.get("est_usd", 0.0)), 4)
+        desk = getattr(self.strategy, "bias_desk", None)
+        if desk is not None:
+            now = int(time.time() * 1000)
+            bias = desk.current(now)
+            payload["bias"] = None if bias is None else {
+                "bias": bias.bias, "regime": bias.regime,
+                "confidence": bias.confidence, "age_min": int(bias.age_minutes(now))}
+            payload["bias_calls"] = desk.calls
         path = self.data_dir / "status.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -178,6 +187,25 @@ class Engine:
             # Closed round trips from the persisted fills, so the LLM can see
             # what its own recent decisions did and adjust its next proposal.
             self.strategy.trade_history, _ = pair_trades(self.state.fills)
+
+    def _refresh_bias(self, now_ms: int) -> None:
+        """Refresh the slow bias read just before paying for an entry call.
+
+        Context only: a desk failure never blocks or alters a trade. Only
+        LlmUnavailable escapes, so the supervisor restarts a blind process.
+        """
+        desk = getattr(self.strategy, "bias_desk", None)
+        if desk is None:
+            return
+        spend = getattr(self.strategy, "spend_blocked", None)
+        if callable(spend) and spend():
+            return
+        try:
+            desk.refresh(now_ms)
+        except LlmUnavailable:
+            raise
+        except Exception as error:  # noqa: BLE001 - advisory read must not stop trading
+            self.log(f"warn: bias desk error: {error}")
 
     def _daily_cap_reached(self, now_ms: int) -> bool:
         """Read-only twin of the reservation check; uncertain state defers to it."""
@@ -454,6 +482,7 @@ class Engine:
             if skip:
                 self.write_status(blocked or skip.removeprefix("llm-skipped:"), mark)
                 return "flat"
+            self._refresh_bias(now_ms)
             signal = self.strategy.evaluate(candles)
             action = self._interpret_action(signal.side)
             if action == "enter" and signal.side and not blocked and self._fresh(latest, now_ms) and self._spread_ok():

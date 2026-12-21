@@ -76,6 +76,20 @@ exit reason, net USD, and the entry proposal's confidence and thesis, plus
 long/short win-loss stats. `llm_log.jsonl` records the thesis next to each
 proposal. It learns in context from its stored fills, not by retraining weights.
 
+**Bias desk** (`bias_source`, default `off`): the entry model only sees ~30 bars
+of 15m data, so a slow desk adds higher-timeframe context. `builtin` asks the
+same LLM every `bias_refresh_minutes` (default 240) for
+`{bias, regime, confidence, catalysts}` from 4h/1d candles plus funding, open
+interest and premium (no news feed; catalysts must come from that data). It runs
+only right before a paid entry call, so a gated-out or blocked bar costs nothing,
+and costs ~$0.0003 per read (`bias_log.jsonl`). The read lands in
+`<data-dir>/bias.json` and the prompt as context only: it never gates, sizes or
+places anything, and a read older than `bias_max_age_minutes` (default 720) is
+omitted. `file` skips the model and only reads `bias.json`, so an external
+news or multi-agent desk can write the same schema. `hlbot bias [--refresh]`
+shows or regenerates the read; `status.json` carries it too. It is untested as
+an edge: run it in paper and compare with `hlbot review` before enabling live.
+
 Paper-test
 the LLM mode before live: model signals are slower and less deterministic than
 the cross. `hlbot backtest` supports `strategy = "ema"` only and rejects LLM

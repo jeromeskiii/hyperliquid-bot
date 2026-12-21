@@ -67,6 +67,12 @@ llm_daily_spend_cap_usd = 0.0
 # and thesis, long/short stats) so it can adapt from its own record.
 # 0 disables trade feedback. Default 10.
 llm_history_trades = 10
+# Bias desk: slow higher-timeframe read shown to the entry model as context
+# only (never gates or sizes). off | builtin (LLM from 4h/1d + funding/OI) |
+# file (reads <data-dir>/bias.json written by an external process).
+bias_source = "off"
+bias_refresh_minutes = 240   # builtin: regenerate when older than this
+bias_max_age_minutes = 720   # reads older than this are not shown
 
 # Entry gates and prompt context. They only read closed candles, so they work
 # in paper AND live; with strategy = "llm" the regime gate runs BEFORE the
