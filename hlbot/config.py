@@ -20,6 +20,7 @@ INTERVALS = {
 NETWORKS = {"mainnet", "testnet"}
 MODES = {"paper", "live"}
 STRATEGIES = {"ema", "llm"}
+BIAS_SOURCES = {"off", "builtin", "file"}
 
 
 class ConfigError(ValueError):
@@ -108,6 +109,13 @@ class Config:
     # thesis) shown to the model so it can learn from its own record. 0 omits
     # trade history from the prompt.
     llm_history_trades: int = 10
+    # Bias desk: a slow higher-timeframe read (bias/regime/confidence/catalysts)
+    # shown to the entry model as context only; it never gates or sizes.
+    # "builtin" asks the LLM from 4h/1d candles + funding/OI; "file" only reads
+    # <data-dir>/bias.json written by an external process. "off" omits it.
+    bias_source: str = "off"
+    bias_refresh_minutes: int = 240   # builtin: regenerate when older than this
+    bias_max_age_minutes: int = 720   # a read older than this is not shown
 
     @property
     def base_url(self) -> str:
@@ -182,6 +190,14 @@ def validate(cfg: Config) -> Config:
     _check(cfg.llm_price_out_usd_per_mtok >= 0, "llm_price_out_usd_per_mtok must be >= 0")
     _check(cfg.llm_daily_spend_cap_usd >= 0, "llm_daily_spend_cap_usd must be >= 0")
     _check(0 <= cfg.llm_history_trades <= 100, "llm_history_trades must be in [0, 100]")
+    _check(cfg.bias_source in BIAS_SOURCES, f"bias_source must be one of {sorted(BIAS_SOURCES)}")
+    _check(type(cfg.bias_refresh_minutes) is int and 15 <= cfg.bias_refresh_minutes <= 10_080,
+           "bias_refresh_minutes must be an integer in [15, 10080]")
+    _check(type(cfg.bias_max_age_minutes) is int
+           and cfg.bias_refresh_minutes <= cfg.bias_max_age_minutes <= 20_160,
+           "bias_max_age_minutes must be an integer in [bias_refresh_minutes, 20160]")
+    _check(cfg.bias_source == "off" or cfg.strategy == "llm",
+           "bias_source needs strategy = 'llm'")
     if cfg.strategy == "llm":
         _check(bool(re.fullmatch(r"https?://\S+", cfg.llm_base_url)),
                "llm_base_url must be an http(s) URL")

@@ -16,10 +16,11 @@ from . import __version__
 from .alert import notifier, notify, webhook_url
 from .api import ApiError, InfoClient
 from .backtest import MINUTES, Backtester, result_dict
+from .bias import BiasDesk
 from .broker import LiveBroker, PaperBroker
 from .config import Config, ConfigError, load, load_private_key, validate
 from .engine import Engine
-from .llm import LlmClient, LlmStrategy
+from .llm import LlmClient, LlmError, LlmStrategy
 from .risk import Guard
 from .state import StateStore
 from .strategy import EmaAtrStrategy
@@ -80,19 +81,30 @@ def _sz_decimals(info: InfoClient, cfg: Config) -> int:
     return asset.sz_decimals
 
 
-def _strategy(cfg: Config):
+def _llm_client(cfg: Config) -> LlmClient:
+    api_key = os.environ.get(cfg.llm_api_key_env, "").strip()
+    if not api_key:
+        raise ConfigError(
+            f"strategy = 'llm' needs {cfg.llm_api_key_env} set in the environment")
+    return LlmClient(cfg.llm_base_url, cfg.llm_model, api_key,
+                     temperature=cfg.llm_temperature,
+                     json_mode=cfg.llm_json_mode,
+                     retries=cfg.llm_retries,
+                     extra_body=cfg.llm_extra_body)
+
+
+def _strategy(cfg: Config, info: InfoClient | None = None,
+              data_dir: Path | None = None, log_fn=None):
     """Build the configured strategy; the LLM one needs its API key."""
     if cfg.strategy == "llm":
-        api_key = os.environ.get(cfg.llm_api_key_env, "").strip()
-        if not api_key:
-            raise ConfigError(
-                f"strategy = 'llm' needs {cfg.llm_api_key_env} set in the environment")
-        client = LlmClient(cfg.llm_base_url, cfg.llm_model, api_key,
-                           temperature=cfg.llm_temperature,
-                           json_mode=cfg.llm_json_mode,
-                           retries=cfg.llm_retries,
-                           extra_body=cfg.llm_extra_body)
-        return LlmStrategy(cfg, client)
+        strategy = LlmStrategy(cfg, _llm_client(cfg))
+        if cfg.bias_source != "off" and data_dir is not None:
+            # A separate client keeps the desk's token usage out of the entry
+            # calls' accounting. "file" only reads; it needs no model access.
+            desk_client = _llm_client(cfg) if cfg.bias_source == "builtin" else None
+            strategy.bias_desk = BiasDesk(cfg, data_dir / "bias.json", info,
+                                          desk_client, log_fn)
+        return strategy
     return EmaAtrStrategy(cfg)
 
 
@@ -405,7 +417,8 @@ def _run(cfg: Config, args, data_dir: Path, store: StateStore) -> int:
         broker = PaperBroker(cfg, sz_decimals, state)
     else:
         broker.attach(state)
-    engine = Engine(cfg, info, broker, store, _strategy(cfg), Guard(cfg), data_dir, log,
+    strategy = _strategy(cfg, info, data_dir, log)
+    engine = Engine(cfg, info, broker, store, strategy, Guard(cfg), data_dir, log,
                     notifier(webhook_url(cfg)))
 
     def stop(signum, frame):
@@ -439,6 +452,32 @@ def cmd_status(args) -> int:
         print(f"no status at {path}")
         return 1
     print(path.read_text(encoding="utf-8"))
+    return 0
+
+
+def cmd_bias(args) -> int:
+    """Show the bias read; --refresh asks the desk for a new one now."""
+    cfg = _cfg(args)
+    if cfg.bias_source == "off":
+        print("bias_source is 'off' in this config")
+        return 1
+    data_dir = _data_dir(cfg, args.data_dir)
+    info = InfoClient(cfg.base_url)
+    try:
+        client = _llm_client(cfg) if args.refresh and cfg.bias_source == "builtin" else None
+        desk = BiasDesk(cfg, data_dir / "bias.json", info, client)
+        now_ms = int(time.time() * 1000)
+        bias = desk.refresh(now_ms, force=True) if args.refresh else desk.current(now_ms)
+    except (ConfigError, LlmError) as error:
+        print(f"FAIL: {error}")
+        return 1
+    finally:
+        info.close()
+    if bias is None:
+        print(f"no fresh bias at {data_dir / 'bias.json'}"
+              + ("" if args.refresh else " (use --refresh to generate one)"))
+        return 1
+    print(bias.prompt_line(now_ms))
     return 0
 
 
@@ -749,6 +788,12 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--data-dir")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("bias", help="show the higher-timeframe bias read (--refresh to regenerate)")
+    common(p)
+    p.add_argument("--data-dir")
+    p.add_argument("--refresh", action="store_true")
+    p.set_defaults(func=cmd_bias)
 
     p = sub.add_parser("review", help="scorecard over a run's state: trades, fees, LLM cost/confidence")
     common(p)

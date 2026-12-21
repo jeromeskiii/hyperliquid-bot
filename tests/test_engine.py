@@ -832,3 +832,61 @@ def test_engine_syncs_closed_trades_to_llm_strategy(tmp_path):
     assert history[0]["side"] == "long"
     assert history[0]["reason"] == "stop"
     assert history[0]["net"] < 0
+
+
+def test_engine_refreshes_bias_before_paid_call_and_survives_desk_errors(tmp_path):
+    class Desk:
+        def __init__(self, error=None):
+            self.error = error
+            self.refreshed = []
+            self.calls = 0
+
+        def refresh(self, now_ms):
+            self.refreshed.append(now_ms)
+            if self.error:
+                raise self.error
+
+        def current(self, now_ms):
+            return None
+
+    class BiasStrategy(FakeStrategy):
+        def __init__(self, desk):
+            super().__init__()
+            self.bias_desk = desk
+            self.order = []
+
+        def evaluate(self, candles):
+            self.order.append(("evaluate", len(self.bias_desk.refreshed)))
+            return super().evaluate(candles)
+
+    now = 1_800_000_000_000
+    for error in (None, RuntimeError("desk down")):
+        desk = Desk(error)
+        c = cfg()
+        store = StateStore(tmp_path / f"state-{bool(error)}.json")
+        broker = PaperBroker(c, 2, store.load(c.equity_usd))
+        strat = BiasStrategy(desk)
+        engine = Engine(c, FakeInfo(now - INTERVAL_MS["15m"]), broker, store, strat,
+                        Guard(c), tmp_path, lambda m: None)
+        assert engine.step(now) == "open:long"  # a desk failure never blocks the trade
+        assert desk.refreshed == [now]
+        assert strat.order == [("evaluate", 1)]  # refreshed before the paid call
+
+
+def test_engine_does_not_refresh_bias_when_entries_are_blocked(tmp_path):
+    class Desk:
+        refreshed = 0
+        calls = 0
+
+        def refresh(self, now_ms):
+            Desk.refreshed += 1
+
+        def current(self, now_ms):
+            return None
+
+    now = 1_800_000_000_000
+    engine, _, _ = build(tmp_path, now)
+    engine.strategy.bias_desk = Desk()
+    engine.kill_file.write_text("halt\n", encoding="utf-8")
+    assert engine.step(now) == "flat"
+    assert Desk.refreshed == 0

@@ -104,7 +104,7 @@ class LlmClient:
         # endpoint never answered.
         self.last_usage: dict[str, int] | None = None
 
-    def complete(self, user_prompt: str) -> str:
+    def complete(self, user_prompt: str, system_prompt: str | None = None) -> str:
         import httpx
         self.last_usage = None
         body: dict[str, Any] = {
@@ -112,7 +112,7 @@ class LlmClient:
             "temperature": self.temperature,
             **({"response_format": {"type": "json_object"}} if self.json_mode else {}),
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt or SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
         }
@@ -250,6 +250,8 @@ class LlmStrategy:
         # Closed round trips supplied by the engine before each decision; the
         # prompt shows the recent ones as trade feedback.
         self.trade_history: list[dict] = []
+        # Optional BiasDesk; its fresh read is added to the prompt as context.
+        self.bias_desk = None
         # The engine sets this so every decision (including holds and errors)
         # reaches the run log, not just entries.
         self.log = None
@@ -296,8 +298,10 @@ class LlmStrategy:
         tp = self.cfg.take_profit_r
         stop = self.cfg.stop_atr
         history = self._history_section()
+        bias = self.bias_desk.current(latest.ts) if self.bias_desk else None
         return (f"Coin: {self.cfg.coin} on {self.cfg.interval} candles.\n"
                 f"Market data:\n{summary}\n\n"
+                + (f"{bias.prompt_line(latest.ts)}\n\n" if bias else "")
                 + (f"{history}\n\n" if history else "")
                 + f"Configured stop distance: {stop} ATR; take-profit: {tp} R "
                 f"(R = stop distance). Most recent close: {latest.close:.6g}.\n"
