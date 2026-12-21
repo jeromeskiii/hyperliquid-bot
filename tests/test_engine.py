@@ -800,3 +800,35 @@ def test_ema_status_has_no_llm_fields(tmp_path):
     engine.write_status(None, 100.0)
     payload = json.loads((tmp_path / "status.json").read_text())
     assert "llm_calls" not in payload
+
+
+def test_engine_syncs_closed_trades_to_llm_strategy(tmp_path):
+    class HistoryStrategy(FakeStrategy):
+        def __init__(self):
+            super().__init__()
+            self.trade_history = []
+            self.histories = []
+
+        def evaluate(self, candles):
+            self.histories.append(list(self.trade_history))
+            return super().evaluate(candles)
+
+    now = 1_800_000_000_000
+    c = cfg()
+    info = FakeInfo(now - INTERVAL_MS["15m"])
+    store = StateStore(tmp_path / "state.json")
+    state = store.load(c.equity_usd)
+    broker = PaperBroker(c, 2, state)
+    strat = HistoryStrategy()
+    engine = Engine(c, info, broker, store, strat, Guard(c), tmp_path, lambda m: None)
+    assert engine.step(now) == "open:long"
+    assert strat.histories[-1] == []
+    fill = broker.close(now, 100.0, "stop")
+    engine._after_close(fill.pnl, now)
+    info.last_ts = now  # a fresh closed candle after the trade
+    assert engine.step(now + INTERVAL_MS["15m"]) == "flat"
+    history = strat.histories[-1]
+    assert len(history) == 1
+    assert history[0]["side"] == "long"
+    assert history[0]["reason"] == "stop"
+    assert history[0]["net"] < 0

@@ -43,7 +43,7 @@ def load_decisions(path: str | Path) -> list[dict]:
     return out
 
 
-def _pair_trades(fills) -> tuple[list[dict], dict | None]:
+def pair_trades(fills) -> tuple[list[dict], dict | None]:
     """Pair each close fill with the entry that opened it (max one position).
 
     A close whose entry was lost to the 200-fill cap still counts as a trade,
@@ -86,7 +86,7 @@ def _match_confidence(decisions: list[dict], candle_ts: int, side: str) -> float
 
 def scorecard(state: AccountState, decisions: list[dict], start_equity: float,
               mark: float | None = None, llm_min_confidence: float | None = None) -> dict:
-    trades, open_entry = _pair_trades(state.fills)
+    trades, open_entry = pair_trades(state.fills)
     closed = len(trades)
     fees_total = sum(t["entry_fee"] + t["close_fee"] for t in trades) + (
         open_entry.fee if open_entry else 0.0)
@@ -173,4 +173,4 @@ def scorecard(state: AccountState, decisions: list[dict], start_equity: float,
     }
 
 
-__all__ = ["scorecard", "load_decisions", "ENTRY_REASON"]
+__all__ = ["scorecard", "load_decisions", "pair_trades", "ENTRY_REASON"]
