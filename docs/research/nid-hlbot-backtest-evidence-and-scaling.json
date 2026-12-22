@@ -1,0 +1,419 @@
+{
+  "schema_version": "2.0.0",
+  "id": "nid-hlbot-backtest-evidence-and-scaling",
+  "revision": 2,
+  "updated_on": "2026-12-22",
+  "title": "hlbot: validate backtest results and execution economics before scaling",
+  "kind": "finding",
+  "tags": [
+    "hlbot",
+    "backtesting",
+    "execution",
+    "trading",
+    "risk"
+  ],
+  "sources": [
+    {
+      "id": "src-readme",
+      "kind": "documentation",
+      "title": "hlbot README",
+      "reference": "README.md",
+      "coverage": "At commit 441ff9f (branch test/daily-decision-boundary): What it does, Backtest, Safety model and limits.",
+      "sha256": "3ebd83a6577aa939e14480c5377c5f6ef11704530bb38e3d7ce77791ba027464"
+    },
+    {
+      "id": "src-backtest",
+      "kind": "repository",
+      "title": "hlbot historical simulator",
+      "reference": "hlbot/backtest.py",
+      "coverage": "At commit 441ff9f: Backtester.run and _metrics.",
+      "sha256": "346b922ace4590b4ec83532ee4f3177fec9497f9ad5b105034e5b914857cb16d"
+    },
+    {
+      "id": "src-broker",
+      "kind": "repository",
+      "title": "hlbot paper broker",
+      "reference": "hlbot/broker.py",
+      "coverage": "At commit 441ff9f: PaperBroker.open, close and check_candle fee and funding handling.",
+      "sha256": "ca323413ab3db317c96bfd4ae01d788665269061e5a81152b31f31723c961e87"
+    },
+    {
+      "id": "src-risk",
+      "kind": "repository",
+      "title": "hlbot sizing and guards",
+      "reference": "hlbot/risk.py",
+      "coverage": "At commit 441ff9f: size_position and Guard.",
+      "sha256": "632639bba30e353b5d40cce64fad77fb8b823055a9cf678355762b4f726c7637"
+    },
+    {
+      "id": "src-crosscheck",
+      "kind": "documentation",
+      "title": "Historical Backtrader cross-check results",
+      "reference": "tools/RESULTS.md",
+      "coverage": "Historical report dated 2026-12-14: signal parity, results, variants and caveats.",
+      "sha256": "5807abd5be4249ff23c71ddbe4feebb73a773e6d895c778c6cb45ac7be646a1e"
+    },
+    {
+      "id": "src-sweep-code",
+      "kind": "repository",
+      "title": "Parameterized fixed-config sweep implementation",
+      "reference": "tools/sweep.py",
+      "coverage": "At commit 441ff9f: config_for, grid search, pooled net-PnL summaries, frozen end-ts and holdout.",
+      "sha256": "b746e2fef92c6087bc49201a059306fa9ff05ede5c9df395306b00c5b200dd77"
+    },
+    {
+      "id": "src-sweep-tests",
+      "kind": "repository",
+      "title": "Sweep accounting parity tests",
+      "reference": "tests/test_sweep.py",
+      "coverage": "At commit 441ff9f: ADX parity, cached Backtester exact net-accounting parity across funding levels, and pooled sample/window gate tests.",
+      "sha256": "0f566d4f764194fbb104186744ff4039d8a1723253288ba73136fff2da143a87"
+    },
+    {
+      "id": "src-results-doc",
+      "kind": "documentation",
+      "title": "4h EMA sweep results and paper forward-test protocol",
+      "reference": "docs/4h-ema-results.md",
+      "coverage": "At commit 441ff9f: frozen method, killed hypotheses, search and holdout tables, caveats, pre-registered verdict rules.",
+      "sha256": "d3b88d02c5f799e2625e6d3f44ecd1335fdda4ecf2b4a69e9e2cc3d904c987a9"
+    },
+    {
+      "id": "src-sweep-meta",
+      "kind": "execution",
+      "title": "Frozen 4h search window metadata",
+      "reference": "docs/research/ema-sweep/4h-fixed/meta.json",
+      "coverage": "Frozen end-ts, 4 x 168d search windows, 120d holdout window, grid, costs and gate.",
+      "sha256": "ca576e2e524688c2ce229d20798724b16899a085a7d86bb3275fa2f293db5114"
+    },
+    {
+      "id": "src-sweep-archive",
+      "kind": "execution",
+      "title": "Archived 1h/4h sweep and holdout summaries",
+      "reference": "docs/research/ema-sweep/",
+      "coverage": "Per-run meta.json, sweep.csv and pooled CSVs for 1h-fixed, 1h-trail, 4h-fixed, 4h-notrend-trail, 4h-trail; plus 4h-holdout.json.",
+      "sha256": "004471ca80c0d016edc3222103a262501cafc057ebf39df23e328114bd9b2256"
+    },
+    {
+      "id": "src-paper-config",
+      "kind": "repository",
+      "title": "Paper forward-test configuration template",
+      "reference": "deploy/config.paper-4h-ema.example.toml",
+      "coverage": "At commit 441ff9f: FIXED_CTRL_s2_tp2 settings, paper-only mode, 0.2% risk.",
+      "sha256": "96dc577d26ca62b901f7305444149067ca427fe16e36dc14982a8477274763f8"
+    },
+    {
+      "id": "src-paper-launcher",
+      "kind": "repository",
+      "title": "Paper forward-test launcher and launchd template",
+      "reference": "deploy/run-paper-4h-ema.sh",
+      "coverage": "At commit 441ff9f: per-coin render and paper-only gate check; template deploy/com.hlbot.paper-4h-ema.plist.template.",
+      "sha256": "26e861ba59066d40c2976e32b3dc2c3e9ea3542f82264839b628d970766dfc53"
+    }
+  ],
+  "claims": [
+    {
+      "id": "cl-backtest",
+      "statement": "The current backtester executes a signal from a closed bar at the next bar open, applies the paper broker and reports profit factor and fee totals. Position sizing uses ATR stop distance, equity-based risk and configured size caps. Per-trade fill.pnl at close deducts the exit fee but not the entry fee or funding; equity and fees_paid include both, so expectancy, avg_r and profit factor are gross of entry fee and funding while ending equity is net.",
+      "basis": "observed",
+      "support": "moderate",
+      "evidence": [
+        {
+          "source_id": "src-backtest",
+          "locator": "Backtester.run, lines 74-160; _metrics, lines 181-211",
+          "role": "supports"
+        },
+        {
+          "source_id": "src-broker",
+          "locator": "PaperBroker.open lines 85-89; close lines 98-104; check_candle funding lines 109-130",
+          "role": "supports"
+        }
+      ],
+      "depends_on": [],
+      "limitations": [
+        "Source inspection establishes implementation logic, not market execution accuracy or current live settings.",
+        "Use tools/sweep.py pooled net metrics, not Backtester expectancy/PF, for net-of-cost decisions."
+      ]
+    },
+    {
+      "id": "cl-size",
+      "statement": "The sizing implementation calculates stop distance from ATR and stop_atr, derives raw size from risk dollars divided by stop distance, and applies leverage and notional caps.",
+      "basis": "observed",
+      "support": "moderate",
+      "evidence": [
+        {
+          "source_id": "src-risk",
+          "locator": "size_position, lines 56-79",
+          "role": "supports"
+        }
+      ],
+      "depends_on": [],
+      "limitations": [
+        "Fees, slippage, size rounding, minimum notional, caps and gaps can affect actual loss and normalized costs."
+      ]
+    },
+    {
+      "id": "cl-crosscheck",
+      "statement": "An earlier Backtrader cross-check (2026-12-14) reported signal parity but a materially different 3 ATR historical result from hlbot's own backtester. It is a different engine and regime, and predates the sweep and accounting fixes below; treat it as history only.",
+      "basis": "observed",
+      "support": "moderate",
+      "evidence": [
+        {
+          "source_id": "src-crosscheck",
+          "locator": "Signal parity, results, variants and caveats",
+          "role": "context"
+        }
+      ],
+      "depends_on": [],
+      "limitations": [
+        "Not rerun after the funding and net-accounting corrections."
+      ]
+    },
+    {
+      "id": "cl-sweep-old",
+      "statement": "The first sweep iteration hard-coded two EMA configurations with stop multiples 2 and 1.5, assumed negligible funding, and averaged per-window profit factors, printing 40 rows to /tmp/sweep-1h-3atr/sweep.csv. Its conclusions are superseded by cl-sweep-v2 and the archived runs; no coin reached three positive windows, neither configuration reached 40 pooled trades, and the proposed 30-minute grid was not run.",
+      "basis": "observed",
+      "support": "weak",
+      "evidence": [
+        {
+          "source_id": "src-results-doc",
+          "locator": "Method and Hypotheses killed sections",
+          "role": "context"
+        }
+      ],
+      "depends_on": [
+        "cl-sweep-old-scope"
+      ],
+      "limitations": [
+        "The /tmp CSVs are temporary; the results that matter were regenerated and archived under docs/research/ema-sweep/."
+      ]
+    },
+    {
+      "id": "cl-sweep-old-scope",
+      "statement": "The old sweep had two hard-coded configs, applied 5 bps slippage and 4.5 bps taker fees, defaulted funding to zero, and reported a mean of finite per-window profit factors rather than pooled trade-level PF. It has been replaced by tools/sweep.py at commit 441ff9f.",
+      "basis": "observed",
+      "support": "moderate",
+      "evidence": [
+        {
+          "source_id": "src-sweep-code",
+          "locator": "config_for and grid/CLI handling",
+          "role": "supports"
+        }
+      ],
+      "depends_on": [],
+      "limitations": [
+        "Mean window PF excludes infinite values and can include zero-trade windows."
+      ]
+    },
+    {
+      "id": "cl-sweep-v2",
+      "statement": "The current sweep (tools/sweep.py, commit 441ff9f) searches gate, stop, take-profit and trailing grids over 4 non-overlapping frozen windows, holds out an untouched tail, and computes per-trade net PnL as gross minus entry fee, exit fee and funding, pooled at trade level with 1e-9 equity parity against Backtester. Every archive records the config hash, windows, costs and gate in meta.json.",
+      "basis": "observed",
+      "support": "moderate",
+      "evidence": [
+        {
+          "source_id": "src-sweep-code",
+          "locator": "config_for, run/search, holdout and summary functions",
+          "role": "supports"
+        },
+        {
+          "source_id": "src-sweep-tests",
+          "locator": "test_run_cached_matches_backtester_and_accounting_is_exact; test_pool_results_respects_sample_and_window_gates",
+          "role": "supports"
+        },
+        {
+          "source_id": "src-sweep-meta",
+          "locator": "Full document",
+          "role": "supports"
+        }
+      ],
+      "depends_on": [],
+      "limitations": [
+        "Hyperliquid candleSnapshot caps history at 5,000 candles per interval, so 4h has 4,955 candles (833d) and 1h only 208d; earlier multi-regime depth is unavailable on 1h.",
+        "Cost model assumes 5.0 bps slippage, 4.5 bps taker fee and 0.125 bps/h funding; it does not model queue position, partial fills, liquidity, or gaps beyond the bar open/stop logic.",
+        "Thin trade counts at 4h: 240-269 search trades over 833d across five coins for the top candidates."
+      ]
+    },
+    {
+      "id": "cl-funding",
+      "statement": "Earlier sweeps assumed 0.0125 bps/h funding, 10x too low. Hyperliquid's baseline clamp is 0.01% per 8h, i.e. 0.125 bps/h, and the frozen 4h runs use that rate.",
+      "basis": "observed",
+      "support": "moderate",
+      "evidence": [
+        {
+          "source_id": "src-results-doc",
+          "locator": "Method section, funding bullet",
+          "role": "supports"
+        },
+        {
+          "source_id": "src-sweep-meta",
+          "locator": "costs.funding_bps_hour",
+          "role": "supports"
+        }
+      ],
+      "depends_on": [],
+      "limitations": [
+        "Actual funding varies by coin and time around the baseline; the model uses a flat rate."
+      ]
+    },
+    {
+      "id": "cl-search",
+      "statement": "Under the frozen protocol (4 x 168d search windows, 2024-10-21 to 2026-08-24, five coins, EMA 12/48, gate >=40 trades/coin, >=3/4 positive windows and pooled net PF >=1.2 on >=2 coins), 1h qualified 0/144 trials (108 fixed TP, 36 trailing 3 ATR); 4h without the 200-EMA trend filter qualified 4/36 trailing trials but ex-top-5-R was negative; 4h with trend 200 on qualified 11/108 fixed-TP and 6/36 trailing trials. The ungated control FIXED_CTRL_s2_tp2 pooled 240 trades, netR +58.4, PF 1.417, 3/4 positive windows, and was carried into the holdout.",
+      "basis": "observed",
+      "support": "moderate",
+      "evidence": [
+        {
+          "source_id": "src-results-doc",
+          "locator": "Hypotheses killed and 4h search sections",
+          "role": "supports"
+        },
+        {
+          "source_id": "src-sweep-archive",
+          "locator": "4h-fixed/sweep.csv, 1h-fixed/sweep.csv, 1h-trail/sweep.csv, 4h-notrend-trail/sweep.csv",
+          "role": "supports"
+        }
+      ],
+      "depends_on": [
+        "cl-sweep-v2",
+        "cl-funding"
+      ],
+      "limitations": [
+        "Grid search over 144 trials per family; in-sample qualification is expected to include noise.",
+        "1h has only ~208d of history, so its failure may be partly regime/coverage."
+      ]
+    },
+    {
+      "id": "cl-holdout",
+      "statement": "Evaluated once on the untouched 120d holdout (2026-08-24 to 2026-12-22), all five pre-registered candidates had pooled net PF 1.47-2.39 over 30-39 trades and were positive on 4/5 coins. FIXED_CTRL_s2_tp2 had 38 trades, netR +10.48, avgR +0.276, PF 1.473, 4/5 coins with PF >=1.2. The ADX-15/TP-3 finalist was +12.97R / PF 1.636 on 30 trades; trailing variants were +15.85R to +27.55R / PF 1.69-2.39 on 33-39 trades. DOGE lost in every candidate; the holdout was a down market (buy-and-hold -38% to -48% on 4/5 coins), so it mostly confirms the short side (FIXED_CTRL longs about 0R, shorts +13.5R).",
+      "basis": "observed",
+      "support": "moderate",
+      "evidence": [
+        {
+          "source_id": "src-results-doc",
+          "locator": "Untouched 120d holdout, Caveats, and Forward test sections",
+          "role": "supports"
+        },
+        {
+          "source_id": "src-sweep-archive",
+          "locator": "4h-holdout.json and 4h-*/pooled*.csv",
+          "role": "supports"
+        }
+      ],
+      "depends_on": [
+        "cl-sweep-v2",
+        "cl-funding"
+      ],
+      "limitations": [
+        "Single regime of about four months; 6-8 trades per coin; five coins are largely one correlated macro exposure.",
+        "Paper trailing variants cannot run unchanged live because exchange triggers do not ratchet (paper_trailing_atr is paper-only).",
+        "Even 2.39 PF is based on 33 trades and 4/5 coins; not evidence for scaling size."
+      ]
+    },
+    {
+      "id": "cl-paper-forward",
+      "statement": "Five launchd paper agents (com.hlbot.paper-4h-ema-{sol,btc,eth,arb,doge}) started 2026-12-22 running FIXED_CTRL_s2_tp2: 4h, EMA 12/48, trend 200 on, 2 ATR stop, 2R take profit, reverse_exit false, ADX/breakout gates off, risk_per_trade_pct 0.2; each coin has its own $10k paper account and paper-only config. The pre-registered verdict is fixed before the first fill: evaluate after >=30 pooled closed trades (roughly 10-12 weeks); continue if pooled net PF >=1.2, avgR >0 and >=3/5 coins positive; kill if pooled PF <1.0 after >=20 trades; also compare paper fills, fees and funding to the sweep cost model; change no parameters mid-run.",
+      "basis": "observed",
+      "support": "weak",
+      "evidence": [
+        {
+          "source_id": "src-results-doc",
+          "locator": "Forward test and Pre-registered verdict sections",
+          "role": "supports"
+        },
+        {
+          "source_id": "src-paper-config",
+          "locator": "Full file",
+          "role": "supports"
+        },
+        {
+          "source_id": "src-paper-launcher",
+          "locator": "Full script and plist template",
+          "role": "supports"
+        }
+      ],
+      "depends_on": [
+        "cl-holdout"
+      ],
+      "limitations": [
+        "At capture time no fills yet; agents had only written initial state.",
+        "The plists execute from the worktree path .../workspaces/hlbot/merfolk; removing that worktree makes the agents restart and fail.",
+        "Paper fills and fixed funding do not prove live execution; 30 pooled trades is a minimum for a verdict, not significance."
+      ]
+    },
+    {
+      "id": "cl-readiness",
+      "statement": "The bounded offline sweep with a held-out validation set has been run, and the result supports only paper forward testing, not scaling. Live configuration and the account were not inspected, and paper fills cannot prove live execution.",
+      "basis": "hypothesis",
+      "support": "unassessed",
+      "evidence": [
+        {
+          "source_id": "src-readme",
+          "locator": "Backtest and Safety model and limits sections",
+          "role": "context"
+        },
+        {
+          "source_id": "src-results-doc",
+          "locator": "Caveats and Forward test sections",
+          "role": "context"
+        }
+      ],
+      "depends_on": [
+        "cl-crosscheck",
+        "cl-backtest",
+        "cl-sweep-v2",
+        "cl-funding",
+        "cl-search",
+        "cl-holdout",
+        "cl-paper-forward"
+      ],
+      "limitations": [
+        "This is a forward-test posture, not an established edge; no local trial proves live profitability or supports sizing up.",
+        "The live SOL 15m LLM experiment is separate and was not changed; LiveBroker still raises on positions in other coins, so multi-coin live needs a portfolio-aware broker refactor or a single-coin start.",
+        "Backtester expectation/PF still omit entry fee and funding; the sweep is the net source of truth."
+      ]
+    }
+  ],
+  "application": {
+    "project": "hlbot trading research",
+    "proposal": "Run the pre-registered five-coin 4h EMA paper forward test unchanged until the verdict threshold; do not tune parameters, scale size, or touch the live account on the strength of a single-regime holdout.",
+    "conditions": [
+      "Review working-tree revision 441ff9f on branch test/daily-decision-boundary and the source hashes above; validate live config separately without exposing credentials.",
+      "Do not change paper parameters mid-run; evaluate only at >=30 pooled closed trades with the rules in docs/4h-ema-results.md.",
+      "Compare recorded paper fills, fees and funding with the sweep cost model (5.0 bps slippage, 4.5 bps taker, 0.125 bps/h funding).",
+      "Before merging or removing the worktree, reinstall the paper plists from the main checkout or unload them."
+    ],
+    "risks": [
+      "Historical results are in-sample except for one 120d holdout in a single down regime with correlated coins and 6-8 trades/coin.",
+      "Backtests do not model queue, partial fills, liquidity or variable funding; live orders can cost more.",
+      "Trailing variants are paper-only and cannot go live unchanged.",
+      "The paper agents depend on the current worktree path; removing it breaks them.",
+      "Source documentation and historical numbers may be stale; live ledger, account status and config were not inspected."
+    ],
+    "estimated_effort": null
+  },
+  "experiments": [
+    {
+      "id": "exp-paper-4h-ema",
+      "status": "running",
+      "started_on": "2026-12-22",
+      "protocol": "docs/4h-ema-results.md: FIXED_CTRL_s2_tp2 on SOL BTC ETH ARB DOGE, 4h, EMA 12/48, trend 200, stop 2 ATR, TP 2R, gates off, 0.2% risk, paper-only.",
+      "verdict_rules": [
+        "Evaluate at >=30 pooled closed trades (approx. 10-12 weeks).",
+        "Continue if pooled net PF >=1.2, avgR >0, >=3/5 coins positive.",
+        "Kill if pooled net PF <1.0 after >=20 trades.",
+        "Check paper fills/fees/funding against model assumptions; do not change parameters mid-run."
+      ]
+    }
+  ],
+  "decision": {
+    "posture": "paper forward test",
+    "claim_ids": [
+      "cl-readiness"
+    ],
+    "experiment_ids": [
+      "exp-paper-4h-ema"
+    ],
+    "rationale": "The frozen 4h search and untouched 120d holdout show net-of-cost PF 1.47-2.39 on 5/5 pre-registered candidates, positive on 4/5 coins, but over 30-39 trades in one crash regime with five correlated coins. That warrants the pre-registered paper forward test, not live scaling. Earlier conclusions (1h edge, fixed two-config sweep, 10x-too-low funding, gross PF) are superseded; the gap in Backtester per-trade net accounting is documented and the sweep is the net source of truth.",
+    "next_move": "Leave the five paper agents untouched; do a weekly check of data/paper-4h-ema-<coin>/ and ~/Library/Logs/hlbot/paper-4h-ema-*.err.log. Before Orca removes this worktree, merge to main and reinstall the plists from the main checkout. Decide only at the pre-registered >=30 pooled trades. Optionally fix Backtester per-trade net accounting later."
+  },
+  "links": []
+}
