@@ -91,15 +91,14 @@ def test_gap_probe_future_dated_input_is_currently_accepted(series, options):
 @pytest.mark.parametrize(
     "fee_bps,slip_bps,funding_hour,expected_fees,expected_loss",
     [(10, 0, 0, 0.5, 0.5), (0, 20, 0, 0, 1.0),
-     (0, 0, 8, 0, 0.15), (10, 20, 0, 0.5, 1.5)],
+     (0, 0, 8, 0, 0.2), (10, 20, 0, 0.5, 1.5)],
 )
 def test_each_supplied_cost_reduces_equity_by_hand_calculation(
         series, options, fee_bps, slip_bps, funding_hour, expected_fees, expected_loss):
     # Size = $50 / $20 = 2.5. Flat reference price = $100.
     # Fees: $250 * 10bps twice = $0.50.
     # Slippage: (100.2 - 99.8) * 2.5 = $1.
-    # Funding: $250 * 8bps/hour * 0.25h * 3 processed bars = $0.15.
-    # The nontrailing final bar's funding is omitted; see the separate gap probe.
+    # Funding: $250 * 8bps/hour * 0.25h * 4 held bars = $0.20.
     cfg = replace(options, taker_fee_bps=fee_bps, slippage_bps=slip_bps)
     result = Backtester(cfg, 3, funding_hour, strategy=ProbeStrategy(Side.LONG)).run(series)
     assert result.trades == 1
@@ -122,9 +121,7 @@ def test_gap_probe_omitted_costs_are_accepted_without_warning(series, options):
     assert costed.ending_equity == pytest.approx(9_999.74975, rel=0, abs=1e-8)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="nontrailing final bar skips funding (known gap)")
-def test_funding_should_cover_final_held_bar(series, options):
+def test_funding_covers_final_held_bar(series, options):
     result = Backtester(options, 3, 8, strategy=ProbeStrategy(Side.LONG)).run(series)
     # Four held bars, including the final closed bar: 34, 35, 36, 37.
     assert result.ending_equity == pytest.approx(

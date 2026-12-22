@@ -514,10 +514,8 @@ def run_cached(
 
     last = candles[hi - 1]
     if state.position is not None:
-        fill = None
-        if trailing_atr:
-            apply_funding_for_bar()
-            fill = broker.check_candle(last, funding_per_bar)
+        apply_funding_for_bar()
+        fill = broker.check_candle(last, funding_per_bar)
         if fill is None:
             fill = broker.close(last.ts, last.close, ExitReason.MANUAL.value)
         record_trade(fill, fill.reason)

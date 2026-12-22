@@ -141,15 +141,15 @@ def test_final_bar_respects_trailed_stop_and_gap(monkeypatch, side, gap):
     assert result.avg_r == pytest.approx(-0.05 if gap else 0)
 
 
-def test_nontrailing_final_bar_keeps_legacy_manual_close():
+def test_nontrailing_final_bar_respects_stop():
     candles = [Candle(i * 900_000, 100, 100, 100, 100) for i in range(36)]
     candles[35] = Candle(candles[35].ts, 100, 101, 70, 100)
     signals = {candles[33].ts: Signal(Side.LONG, 'recorded', 10.0)}
     result = Backtester(cfg(take_profit_r=0, slippage_bps=0, taker_fee_bps=0), 3,
                         strategy=RecordedStrategy(signals)).run(candles)
     assert result.trades == 1
-    assert result.ending_equity == pytest.approx(10_000)
-    assert result.avg_r == 0
+    assert result.ending_equity == pytest.approx(10_000 - 50)
+    assert result.avg_r == pytest.approx(-1.0)
 
 
 @pytest.mark.parametrize('side', [Side.LONG, Side.SHORT])
