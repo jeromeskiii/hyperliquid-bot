@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Live 4h EMA (SOL) agent. Stops the old com.hlbot LLM job first so only one
+  process signs for the account. Create the untracked config and set its
+  alert_webhook there (the tracked template ships with an empty webhook):
+    mkdir -p data ~/Library/Logs/hlbot
+    cp deploy/config.live-4h-ema.example.toml data/config.live-4h-ema-sol.toml
+    # edit data/config.live-4h-ema-sol.toml: set alert_webhook
+    launchctl bootout gui/$(id -u)/com.hlbot || true
+    sed "s|__ROOT__|$PWD|g; s|__HOME__|$HOME|g" \
+      deploy/com.hlbot.live-4h-ema.plist.template \
+      > ~/Library/LaunchAgents/com.hlbot.live-4h-ema-sol.plist
+    plutil -lint ~/Library/LaunchAgents/com.hlbot.live-4h-ema-sol.plist
+    launchctl load ~/Library/LaunchAgents/com.hlbot.live-4h-ema-sol.plist
+  Replace the existing com.hlbot.heartbeat job with a rendered heartbeat
+  template using __DATA_DIR__=data/live-4h-ema-sol so it watches this state.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.hlbot.live-4h-ema-sol</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>__ROOT__/deploy/run-live-4h-ema.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>__ROOT__</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/hlbot/live-4h-ema-sol.out.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/hlbot/live-4h-ema-sol.err.log</string>
+</dict>
+</plist>
