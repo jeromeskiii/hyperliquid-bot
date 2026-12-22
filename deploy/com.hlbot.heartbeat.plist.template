@@ -1,13 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Heartbeat companion to com.hlbot.plist. Runs `hlbot heartbeat` every five
+  Heartbeat companion to a live job. Runs `hlbot heartbeat` every five
   minutes; a silence past ~5 minutes exits 2 and posts to alert_webhook.
-  Replace __PROJECT_DIR__, then:
-    cp deploy/com.hlbot.heartbeat.plist.template ~/Library/LaunchAgents/com.hlbot.heartbeat.plist
+  Substitute __PROJECT_DIR__, __LOG_DIR__, and __DATA_DIR__ (the job's state
+  directory: data/live-4h-ema-sol for the live 4h EMA job, data/live3 for
+  com.hlbot), then replace/reload the single heartbeat job:
+    sed "s|__PROJECT_DIR__|$PWD|g; s|__LOG_DIR__|$HOME/Library/Logs/hlbot|g; s|__DATA_DIR__|data/live-4h-ema-sol|g" \
+      deploy/com.hlbot.heartbeat.plist.template \
+      > ~/Library/LaunchAgents/com.hlbot.heartbeat.plist
     plutil -lint ~/Library/LaunchAgents/com.hlbot.heartbeat.plist
+    launchctl bootout gui/$(id -u)/com.hlbot.heartbeat || true
     launchctl load ~/Library/LaunchAgents/com.hlbot.heartbeat.plist
-  Unload it together with com.hlbot, or it will page you about the pause.
+  Unload it together with the bot, or it will page you about the pause.
   The interpreter is named directly, not deploy/run-heartbeat.sh: on an external
   volume /bin/sh is refused by TCC under launchd (see com.hlbot.plist.template).
 -->
@@ -21,7 +26,7 @@
     <string>hlbot.cli</string>
     <string>heartbeat</string>
     <string>--data-dir</string>
-    <string>data/live3</string>
+    <string>__DATA_DIR__</string>
   </array>
   <key>WorkingDirectory</key><string>__PROJECT_DIR__</string>
   <key>StartInterval</key><integer>300</integer>

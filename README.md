@@ -356,6 +356,30 @@ Gate to funded mainnet, in order:
    address and perp equity.
 6. Then leave it alone long enough to collect a real sample.
 
+### Live 4h EMA SOL launcher (`FIXED_CTRL_s2_tp2`)
+
+`deploy/run-live-4h-ema.sh` runs the frozen ungated 4h EMA 12/48 SOL strategy on
+mainnet with state in `data/live-4h-ema-sol`. The config is gitignored; create it
+from the tracked template and set the alert endpoint only in that untracked copy:
+
+```sh
+mkdir -p data ~/Library/Logs/hlbot
+cp deploy/config.live-4h-ema.example.toml data/config.live-4h-ema-sol.toml
+# edit data/config.live-4h-ema-sol.toml: set alert_webhook (never commit it)
+chmod 600 keys/mainnet.key
+deploy/run-live-4h-ema.sh --once   # preflight + one pass; omit --once under launchd
+```
+
+The launcher refuses a missing config or any drift from the tracked example
+template except `alert_webhook`, and accepts only an optional `--once`. Stop the
+old `com.hlbot` signing job before loading
+`deploy/com.hlbot.live-4h-ema.plist.template`, and replace the existing heartbeat
+job with `deploy/com.hlbot.heartbeat.plist.template` rendered with
+`__DATA_DIR__=data/live-4h-ema-sol`. Risk differs from the paper forward test:
+`risk_per_trade_pct = 1.5` (paper uses 0.2) because at ~$37 equity the paper risk
+falls below Hyperliquid's $11 minimum order; see `docs/4h-ema-results.md`. To
+stop new entries for this deployment: `hlbot halt --data-dir data/live-4h-ema-sol`.
+
 ## Operations
 
 ```sh
@@ -392,7 +416,11 @@ not post when the state clears.
 
 The loop dying is invisible from inside, so watch it from outside: the heartbeat
 command is meant for a timer (`deploy/com.hlbot.heartbeat.plist.template` runs
-every five minutes). It exits 2 and alerts when `status.json` is older than
+every five minutes). Render that template with `__PROJECT_DIR__`, `__LOG_DIR__`,
+and `__DATA_DIR__` set to the job's state directory (`data/live-4h-ema-sol` for
+the live 4h EMA job or `data/live3` for `com.hlbot`); there is only one
+`com.hlbot.heartbeat` label, so replace/reload it rather than adding a second
+job. It exits 2 and alerts when `status.json` is older than
 `--max-age-seconds` (default `max(60, 3 * poll_seconds)`), and re-alerts at most
 once per limit. Load it with the bot and unload both together. That check dies
 with this Mac. A live loop also posts `hlbot-beacon <network>/<coin>/<mode> <unix>` to
@@ -455,7 +483,8 @@ exchange position, and the exchange-side stop keeps working while it is down.
 
 To roll the deploy back to a previous release SHA:
 
-1. `hlbot halt --data-dir data/live3` (creates `KILL`) and wait for the loop to
+1. `hlbot halt --data-dir data/live-4h-ema-sol` (or `--data-dir data/live3` for
+   the old LLM job; creates `KILL`) and wait for the loop to
    stop writing `status.json`; confirm the account is flat and any exchange
    stops are cancelled. Never roll back while a position is open.
 2. Load the previous SHA in a detached worktree, or check it out in place:
@@ -463,7 +492,7 @@ To roll the deploy back to a previous release SHA:
 3. Validate it read-only against the live API from that worktree before
    restarting the job (the venv can come from the main checkout):
    `PYTHONPATH=/tmp/hlbot-rollback .venv/bin/python -m hlbot.cli doctor --live
-   --key-file keys/mainnet.key --config config.toml`.
+   --key-file keys/mainnet.key --config data/config.live-4h-ema-sol.toml`.
 4. Load the heartbeat job (`com.hlbot.heartbeat.plist`) if it is not already
    running; a silent loop must page someone.
 5. Only then remove `KILL` (`hlbot resume`) and let `KeepAlive` restart the loop.
@@ -567,13 +596,28 @@ acceptance criteria. On branch `feat/analyzer-hyperliquid` (2026-12-17):
 - Full suite (`.venv/bin/python -m pytest`): **316 passed / 0 failed /
   0 skipped / 0 blocked** (`compileall -q hlbot` exit 0).
 
-### Remaining risks and deferred work
+### Remaining risks / known limitations and deferred work
 
-- **Target deployment & rollback (`GAP-007` / `OPS-8`, blocked externally):**
-  Funded testnet entry/stop-out validation on the final commit, a documented
-  rollback drill, and loading `com.hlbot` / heartbeat launchd jobs remain
-  unperformed. Live trading stays halted (`data/live3/KILL`) and flat until
-  completed.
+- **Live deployment & rollback (`GAP-007` / `OPS-8`):** The local launchd job
+  `com.hlbot.live-4h-ema-sol` runs the fixed 4h EMA SOL strategy on funded
+  mainnet with state in `data/live-4h-ema-sol`; the old `com.hlbot` job is
+  stopped. Funded testnet entry/stop-out validation on the final commit and a
+  documented rollback drill remain unperformed; the paper 4h EMA forward test
+  continues separately.
+- **Remediation 2026-12-22 — live alert topic in local history (high, unresolved):**
+  Commit `ca01ff6` still contains the previous ntfy topic in local Git history
+  because history was not rewritten. Rotate that topic and remove/squash the old
+  commit before pushing to the public remote; only the tracked template was
+  scrubbed in the follow-up commit.
+- **Remediation 2026-12-22 — required PR/CI gate (medium, unresolved):** The
+  follow-up remediation commit is on `main` and unpushed per task instruction,
+  so the required branch/PR and GitHub Actions `test (3.11)`/`test (3.13)` checks
+  have not been run on it. Follow-up: move to a PR and let CI pass before merge.
+- **Remediation 2026-12-22 — live endpoint rotation (medium, unresolved):** The
+  untracked `data/config.live-4h-ema-sol.toml` still holds the live webhook used
+  by the running job; rotating the topic requires editing that file and a
+  controlled restart while flat. The tracked template now ships with an empty
+  webhook.
 - **Binance.US `get_json` 429/5xx exhaustion (`GAP-003`, closed):**
   `hlbot/analyzer.py:get_json` now tracks `last_status` and raises
   `RuntimeError` after exhausting 429/5xx retries (matching `hl_info`), instead

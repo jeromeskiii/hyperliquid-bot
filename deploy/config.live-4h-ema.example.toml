@@ -1,0 +1,48 @@
+# Live config template for the 4h EMA strategy (FIXED_CTRL_s2_tp2): 4h EMA
+# 12/48 with the 200-EMA trend filter, 2 ATR stop, 2R take profit, no reverse
+# exit, deterministic gates off. Entry rules mirror the swept/paper config;
+# risk_per_trade_pct is raised from the paper 0.2 because at ~$37 equity the
+# 0.2% stop risk falls below Hyperliquid's $11 minimum order and would skip
+# every entry. At ~$57 SOL / 1.2 ATR this sizes ~0.23 SOL (~$13 notional,
+# stop risk ~1.5% of equity). Live mainnet also needs --i-understand-live-risk.
+# Copy this tracked template to data/config.live-4h-ema-sol.toml (gitignored)
+# and set alert_webhook only in that untracked copy; never commit an endpoint.
+network = "mainnet"
+mode = "live"
+coin = "SOL"
+account_address = "0x714f7FB06D3FC4a3C1f1e624D48B042DfeAD1a95"
+strategy = "ema"
+interval = "4h"
+ema_fast = 12
+ema_slow = 48
+trend_ema = 200
+require_trend_filter = true
+allow_short = true
+atr_period = 14
+stop_atr = 2.0
+take_profit_r = 2.0
+reverse_exit = false
+
+# Gates off (the control won the search ungated).
+paper_adx_min = 0.0
+paper_breakout_bars = 0
+paper_trailing_atr = 0.0
+
+equity_usd = 37.65
+risk_per_trade_pct = 1.5
+max_leverage = 3.0
+max_notional_pct = 50.0
+min_notional_usd = 11.0
+daily_loss_limit_pct = 3.0
+max_consecutive_losses = 3
+cooldown_minutes = 60
+
+slippage_bps = 5.0
+taker_fee_bps = 4.5
+maker_fee_bps = 1.5
+max_spread_bps = 5.0
+poll_seconds = 30
+use_isolated_margin = true
+confirm_mainnet = true
+close_on_exit = false        # keep the position across restarts; exchange stops rest
+alert_webhook = ""            # set in the untracked data/ copy only

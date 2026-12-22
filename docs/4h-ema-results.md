@@ -88,6 +88,26 @@ and runs identically in paper and live.
 - Also check paper fills, fees and funding against the sweep's cost model.
 - Do not change parameters mid-run.
 
+## Live deployment (2026-12-22)
+
+The fixed ungated 4h EMA SOL strategy is deployed live on mainnet from
+`deploy/config.live-4h-ema.example.toml` via `deploy/run-live-4h-ema.sh` and
+`deploy/com.hlbot.live-4h-ema.plist.template`, with state in
+`data/live-4h-ema-sol` and the untracked config at
+`data/config.live-4h-ema-sol.toml`.
+
+- Entry/exit parameters mirror the paper forward test above.
+- `risk_per_trade_pct` is 1.5 (paper: 0.2) because at ~$37 equity the 0.2% stop
+  risk produces an order below Hyperliquid's $11 minimum and would skip every
+  entry; at ~$57 SOL / 1.2 ATR it sizes ~0.23 SOL (~$13 notional, ~1.5% equity
+  stop risk).
+- The tracked template ships with an empty `alert_webhook`; the live endpoint
+  belongs only in the gitignored config copy.
+- The launcher refuses a missing config or any drift from the tracked template
+  except `alert_webhook`, accepts only `--once`, and supplies
+  `--i-understand-live-risk`.
+- The paper forward test and its pre-registered verdict remain unchanged.
+
 ## Reproduce
 
 ```sh

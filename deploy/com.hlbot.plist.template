@@ -7,7 +7,8 @@
     launchctl load ~/Library/LaunchAgents/com.hlbot.plist
   On an external volume, load this job and the heartbeat job only after the
   volume is mounted; keep it on internal disk if you can. Load the heartbeat
-  template too, or nothing notices a silent loop.
+  template too (with __DATA_DIR__=data/live3 for this job), or nothing notices
+  a silent loop.
 
   Do not point ProgramArguments at run-hlbot.sh (or the .venv/bin/hlbot shim):
   under TCC a launchd agent gets EPERM on /Volumes, and /bin/sh is the process
