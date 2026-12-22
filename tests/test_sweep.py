@@ -91,6 +91,11 @@ def test_run_cached_matches_backtester_and_accounting_is_exact(overrides, fundin
     assert fast_res.ending_equity == pytest.approx(bt_res.ending_equity, abs=1e-9)
     assert fast_res.fees_paid == pytest.approx(bt_res.fees_paid, abs=1e-9)
     assert fast_res.halted == bt_res.halted
+    assert fast_res.avg_r == pytest.approx(bt_res.avg_r, abs=1e-9)
+    assert fast_res.avg_r == pytest.approx(bt_res.expectancy, abs=1e-9)
+    assert fast_res.pf_net == pytest.approx(bt_res.profit_factor, rel=1e-9, abs=1e-9)
+    assert fast_res.wins == bt_res.wins
+    assert fast_res.losses == bt_res.losses
     # Exact net PnL accounting: includes entry fee, exit fee, and funding.
     assert sum(t.net_pnl_usd for t in fast_res.trades) == pytest.approx(
         fast_res.ending_equity - fast_res.starting_equity, abs=1e-9

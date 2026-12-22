@@ -9,8 +9,7 @@ so older timestamps are fetched by chaining backward. Windows are defined from a
 frozen UTC ``--end-ts`` with an optional untouched ``--holdout-days`` tail.
 
 Every trade's net PnL is exact (equity_after - equity_before), which equals
-gross_pnl - entry_fee - exit_fee - funding, avoiding Backtester's omission of
-entry fee and funding from per-trade fill.pnl / expectancy / profit factor.
+gross_pnl - entry_fee - exit_fee - funding, matching hlbot.backtest.Backtester.
 
 Usage:
   .venv/bin/python tools/sweep.py --coins SOL BTC ETH ARB DOGE \\
