@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  One agent per coin (__COIN__ = SOL BTC ETH ARB DOGE, __COIN_LC__ lowercase):
+    for c in SOL BTC ETH ARB DOGE; do
+      lc=$(echo $c | tr A-Z a-z)
+      sed "s|__ROOT__|$PWD|g; s|__HOME__|$HOME|g; s|__COIN__|$c|g; s|__COIN_LC__|$lc|g" \
+        deploy/com.hlbot.paper-4h-ema.plist.template \
+        > ~/Library/LaunchAgents/com.hlbot.paper-4h-ema-$lc.plist
+      launchctl load ~/Library/LaunchAgents/com.hlbot.paper-4h-ema-$lc.plist
+    done
+  Stop with launchctl unload on each plist. Paper-only.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.hlbot.paper-4h-ema-__COIN_LC__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>__ROOT__/deploy/run-paper-4h-ema.sh</string>
+    <string>__COIN__</string>
+  </array>
+  <key>WorkingDirectory</key><string>__ROOT__</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/hlbot/paper-4h-ema-__COIN_LC__.out.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/hlbot/paper-4h-ema-__COIN_LC__.err.log</string>
+</dict>
+</plist>

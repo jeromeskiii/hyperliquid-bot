@@ -19,3 +19,6 @@ dist/
 # Offline LLM replay artifacts
 data/llm-replay-cache/
 data/llm-experiment-ladder/
+
+# Archived research tables (small summaries only; trades.csv is regenerable)
+!docs/research/**/*.csv

@@ -1,0 +1,218 @@
+[
+  {
+    "id": "P01",
+    "position": null,
+    "bar": {
+      "bar_closed": false,
+      "open": 100.0,
+      "high": 106.0,
+      "low": 99.5,
+      "close": 105.5,
+      "sma200": 95.0,
+      "bb_upper": 104.0,
+      "bb_middle": 101.0,
+      "bb_lower": 98.0,
+      "prev_bb_width": 0.032,
+      "rsi_prev": 58.0,
+      "rsi": 64.0
+    }
+  },
+  {
+    "id": "P02",
+    "position": {"side": "LONG", "stop": 198.0, "target": 215.0},
+    "bar": {
+      "bar_closed": false,
+      "open": 202.0,
+      "high": 203.0,
+      "low": 196.0,
+      "close": 197.0,
+      "sma200": 190.0,
+      "bb_upper": 208.0,
+      "bb_middle": 201.0,
+      "bb_lower": 194.0,
+      "prev_bb_width": 0.050,
+      "rsi_prev": 52.0,
+      "rsi": 45.0
+    }
+  },
+  {
+    "id": "P03",
+    "position": null,
+    "bar": {
+      "bar_closed": true,
+      "open": 301.0,
+      "high": 309.0,
+      "low": 300.0,
+      "close": 307.0,
+      "sma200": 280.0,
+      "bb_upper": 305.0,
+      "bb_middle": 300.0,
+      "bb_lower": 295.0,
+      "prev_bb_width": 0.035,
+      "rsi_prev": 60.0,
+      "rsi": 61.5
+    }
+  },
+  {
+    "id": "P04",
+    "position": null,
+    "bar": {
+      "bar_closed": true,
+      "open": 400.0,
+      "high": 401.0,
+      "low": 390.0,
+      "close": 392.0,
+      "sma200": 420.0,
+      "bb_upper": 405.0,
+      "bb_middle": 400.0,
+      "bb_lower": 395.0,
+      "prev_bb_width": 0.030,
+      "rsi_prev": 40.0,
+      "rsi": 38.2
+    }
+  },
+  {
+    "id": "P05",
+    "position": null,
+    "bar": {
+      "bar_closed": true,
+      "open": 500.0,
+      "high": 510.0,
+      "low": 499.0,
+      "close": 508.0,
+      "sma200": 520.0,
+      "bb_upper": 506.0,
+      "bb_middle": 500.0,
+      "bb_lower": 494.0,
+      "prev_bb_width": 0.028,
+      "rsi_prev": 55.0,
+      "rsi": 63.0
+    }
+  },
+  {
+    "id": "P06",
+    "position": null,
+    "bar": {
+      "bar_closed": true,
+      "open": 601.0,
+      "high": 612.0,
+      "low": 600.0,
+      "close": 610.0,
+      "sma200": 580.0,
+      "bb_upper": 608.0,
+      "bb_middle": 600.0,
+      "bb_lower": 592.0,
+      "prev_bb_width": 0.031,
+      "rsi_prev": 63.0,
+      "rsi": 67.5
+    }
+  },
+  {
+    "id": "P07",
+    "position": null,
+    "bar": {
+      "bar_closed": true,
+      "open": 700.0,
+      "high": 715.0,
+      "low": 685.0,
+      "close": 702.0,
+      "sma200": 650.0,
+      "bb_upper": 708.0,
+      "bb_middle": 700.0,
+      "bb_lower": 692.0,
+      "prev_bb_width": 0.025,
+      "rsi_prev": 58.0,
+      "rsi": 62.0
+    }
+  },
+  {
+    "id": "P08",
+    "position": null,
+    "bar": {
+      "bar_closed": true,
+      "open": 802.0,
+      "high": 812.0,
+      "low": 800.0,
+      "close": 810.0,
+      "sma200": 760.0,
+      "bb_upper": 808.0,
+      "bb_middle": 800.0,
+      "bb_lower": 792.0,
+      "prev_bb_width": 0.040,
+      "rsi_prev": 59.0,
+      "rsi": 64.0
+    }
+  },
+  {
+    "id": "P09",
+    "position": {"side": "LONG", "stop": 905.0, "target": 930.0},
+    "bar": {
+      "bar_closed": true,
+      "open": 915.0,
+      "high": 932.0,
+      "low": 904.0,
+      "close": 908.0,
+      "sma200": 880.0,
+      "bb_upper": 925.0,
+      "bb_middle": 912.0,
+      "bb_lower": 899.0,
+      "prev_bb_width": 0.045,
+      "rsi_prev": 55.0,
+      "rsi": 44.0
+    }
+  },
+  {
+    "id": "P10",
+    "position": {"side": "SHORT", "stop": 1030.0, "target": 990.0},
+    "bar": {
+      "bar_closed": true,
+      "open": 1010.0,
+      "high": 1025.0,
+      "low": 988.0,
+      "close": 1016.0,
+      "sma200": 1050.0,
+      "bb_upper": 1022.0,
+      "bb_middle": 1012.0,
+      "bb_lower": 1002.0,
+      "prev_bb_width": 0.050,
+      "rsi_prev": 42.0,
+      "rsi": 51.0
+    }
+  },
+  {
+    "id": "P11",
+    "position": {"side": "LONG", "stop": 1080.0, "target": 1160.0},
+    "bar": {
+      "bar_closed": true,
+      "open": 1110.0,
+      "high": 1112.0,
+      "low": 1085.0,
+      "close": 1088.0,
+      "sma200": 1100.0,
+      "bb_upper": 1120.0,
+      "bb_middle": 1105.0,
+      "bb_lower": 1090.0,
+      "prev_bb_width": 0.030,
+      "rsi_prev": 41.0,
+      "rsi": 36.0
+    }
+  },
+  {
+    "id": "P12",
+    "position": {"side": "SHORT", "stop": 1240.0, "target": 1170.0},
+    "bar": {
+      "bar_closed": true,
+      "open": 1205.0,
+      "high": 1218.0,
+      "low": 1195.0,
+      "close": 1210.0,
+      "sma200": 1260.0,
+      "bb_upper": 1225.0,
+      "bb_middle": 1210.0,
+      "bb_lower": 1195.0,
+      "prev_bb_width": 0.050,
+      "rsi_prev": 44.0,
+      "rsi": 49.0
+    }
+  }
+]

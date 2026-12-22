@@ -1,0 +1,202 @@
+[
+  {
+    "candidate": "FIXED_CTRL_s2_tp2",
+    "coin": "SOL",
+    "trades": 5,
+    "net_r": 0.898,
+    "pf_net": 1.281,
+    "bh": -38.1
+  },
+  {
+    "candidate": "FIXED_CTRL_s2_tp2",
+    "coin": "BTC",
+    "trades": 7,
+    "net_r": 6.207,
+    "pf_net": 3.836,
+    "bh": -41.5
+  },
+  {
+    "candidate": "FIXED_CTRL_s2_tp2",
+    "coin": "ETH",
+    "trades": 7,
+    "net_r": 1.752,
+    "pf_net": 1.409,
+    "bh": -38.8
+  },
+  {
+    "candidate": "FIXED_CTRL_s2_tp2",
+    "coin": "ARB",
+    "trades": 10,
+    "net_r": 1.834,
+    "pf_net": 1.289,
+    "bh": 4.1
+  },
+  {
+    "candidate": "FIXED_CTRL_s2_tp2",
+    "coin": "DOGE",
+    "trades": 9,
+    "net_r": -0.21,
+    "pf_net": 0.959,
+    "bh": -47.7
+  },
+  {
+    "candidate": "FIXED_TOP_adx15_s2_tp3",
+    "coin": "SOL",
+    "trades": 3,
+    "net_r": 4.917,
+    "pf_net": 5.734,
+    "bh": -38.1
+  },
+  {
+    "candidate": "FIXED_TOP_adx15_s2_tp3",
+    "coin": "BTC",
+    "trades": 6,
+    "net_r": 5.648,
+    "pf_net": 2.681,
+    "bh": -41.5
+  },
+  {
+    "candidate": "FIXED_TOP_adx15_s2_tp3",
+    "coin": "ETH",
+    "trades": 7,
+    "net_r": 0.623,
+    "pf_net": 1.105,
+    "bh": -38.8
+  },
+  {
+    "candidate": "FIXED_TOP_adx15_s2_tp3",
+    "coin": "ARB",
+    "trades": 9,
+    "net_r": 2.891,
+    "pf_net": 1.453,
+    "bh": 4.1
+  },
+  {
+    "candidate": "FIXED_TOP_adx15_s2_tp3",
+    "coin": "DOGE",
+    "trades": 5,
+    "net_r": -1.106,
+    "pf_net": 0.727,
+    "bh": -47.7
+  },
+  {
+    "candidate": "TRAIL_CTRL_s2_tr3",
+    "coin": "SOL",
+    "trades": 5,
+    "net_r": 0.383,
+    "pf_net": 1.126,
+    "bh": -38.1
+  },
+  {
+    "candidate": "TRAIL_CTRL_s2_tr3",
+    "coin": "BTC",
+    "trades": 7,
+    "net_r": 6.679,
+    "pf_net": 4.579,
+    "bh": -41.5
+  },
+  {
+    "candidate": "TRAIL_CTRL_s2_tr3",
+    "coin": "ETH",
+    "trades": 7,
+    "net_r": 3.263,
+    "pf_net": 1.762,
+    "bh": -38.8
+  },
+  {
+    "candidate": "TRAIL_CTRL_s2_tr3",
+    "coin": "ARB",
+    "trades": 10,
+    "net_r": 10.557,
+    "pf_net": 2.701,
+    "bh": 4.1
+  },
+  {
+    "candidate": "TRAIL_CTRL_s2_tr3",
+    "coin": "DOGE",
+    "trades": 10,
+    "net_r": -5.026,
+    "pf_net": 0.352,
+    "bh": -47.7
+  },
+  {
+    "candidate": "TRAIL_adx15_s2_tr3",
+    "coin": "SOL",
+    "trades": 3,
+    "net_r": 2.179,
+    "pf_net": 3.085,
+    "bh": -38.1
+  },
+  {
+    "candidate": "TRAIL_adx15_s2_tr3",
+    "coin": "BTC",
+    "trades": 6,
+    "net_r": 6.208,
+    "pf_net": 4.319,
+    "bh": -41.5
+  },
+  {
+    "candidate": "TRAIL_adx15_s2_tr3",
+    "coin": "ETH",
+    "trades": 7,
+    "net_r": 3.263,
+    "pf_net": 1.762,
+    "bh": -38.8
+  },
+  {
+    "candidate": "TRAIL_adx15_s2_tr3",
+    "coin": "ARB",
+    "trades": 10,
+    "net_r": 10.557,
+    "pf_net": 2.701,
+    "bh": 4.1
+  },
+  {
+    "candidate": "TRAIL_adx15_s2_tr3",
+    "coin": "DOGE",
+    "trades": 7,
+    "net_r": -5.595,
+    "pf_net": 0.024,
+    "bh": -47.7
+  },
+  {
+    "candidate": "TRAIL_adx15_s1.5_tr3",
+    "coin": "SOL",
+    "trades": 3,
+    "net_r": 3.238,
+    "pf_net": 4.061,
+    "bh": -38.1
+  },
+  {
+    "candidate": "TRAIL_adx15_s1.5_tr3",
+    "coin": "BTC",
+    "trades": 6,
+    "net_r": 8.611,
+    "pf_net": 4.986,
+    "bh": -41.5
+  },
+  {
+    "candidate": "TRAIL_adx15_s1.5_tr3",
+    "coin": "ETH",
+    "trades": 7,
+    "net_r": 5.685,
+    "pf_net": 2.314,
+    "bh": -38.8
+  },
+  {
+    "candidate": "TRAIL_adx15_s1.5_tr3",
+    "coin": "ARB",
+    "trades": 10,
+    "net_r": 15.803,
+    "pf_net": 3.42,
+    "bh": 4.1
+  },
+  {
+    "candidate": "TRAIL_adx15_s1.5_tr3",
+    "coin": "DOGE",
+    "trades": 7,
+    "net_r": -5.782,
+    "pf_net": 0.031,
+    "bh": -47.7
+  }
+]

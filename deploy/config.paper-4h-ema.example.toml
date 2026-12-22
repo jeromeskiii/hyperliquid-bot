@@ -1,0 +1,47 @@
+# Template for data/config.paper-4h-ema-<coin>.toml (rendered by run-paper-4h-ema.sh;
+# __COIN__ is substituted). Pre-registered forward test of FIXED_CTRL_s2_tp2 from
+# docs/research/ema-sweep: ungated 4h EMA 12/48 with the 200-EMA trend filter,
+# 2 ATR stop, 2R take profit, no reverse exit. Entry rules mirror the swept
+# config exactly; only risk_per_trade_pct is lowered (0.5 -> 0.2) so five
+# correlated coins stay near 1% aggregate risk. Paper-only; never use this
+# state directory for live trading.
+network = "mainnet"          # live market data, simulated fills
+mode = "paper"
+coin = "__COIN__"
+account_address = ""
+strategy = "ema"
+interval = "4h"
+ema_fast = 12
+ema_slow = 48
+trend_ema = 200
+require_trend_filter = true
+allow_short = true
+atr_period = 14
+stop_atr = 2.0
+take_profit_r = 2.0
+reverse_exit = false
+
+# Gates off (the control won the search ungated).
+paper_adx_min = 0.0
+paper_breakout_bars = 0
+paper_trailing_atr = 0.0
+
+equity_usd = 10000.0
+risk_per_trade_pct = 0.2
+max_leverage = 3.0
+max_notional_pct = 50.0
+min_notional_usd = 11.0
+daily_loss_limit_pct = 3.0
+max_consecutive_losses = 3
+cooldown_minutes = 60
+
+# Sweep cost model (funding is modelled at 0.125 bps/h in the research).
+slippage_bps = 5.0
+taker_fee_bps = 4.5
+maker_fee_bps = 1.5
+max_spread_bps = 5.0
+poll_seconds = 30
+use_isolated_margin = true
+confirm_mainnet = true
+close_on_exit = false        # keep paper positions across restarts
+alert_webhook = ""
