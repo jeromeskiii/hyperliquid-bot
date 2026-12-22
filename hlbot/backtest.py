@@ -173,9 +173,9 @@ class Backtester:
 
         if state.position is not None:
             last = candles[-1]
-            # The last closed bar can still hit the previously active stop or TP.
-            # Keep the historical nontrailing final-bar behavior unchanged.
-            fill = broker.check_candle(last, self.funding) if self.trailing_atr else None
+            # The last closed bar pays funding and can still hit the previously
+            # active stop or TP, trailing or not.
+            fill = broker.check_candle(last, self.funding)
             if fill is None:
                 fill = broker.close(last.ts, last.close, ExitReason.MANUAL.value)
             net_pnl = state.equity - open_equity
