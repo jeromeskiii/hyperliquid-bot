@@ -668,12 +668,30 @@ def test_daily_spend_cap_blocks_further_calls(tmp_path):
         llm_price_out_usd_per_mtok=1.0)
     first = candles_from([100.0] * 40)
     assert strategy.evaluate(first).side is Side.LONG
-    assert strategy.spend_blocked()
+    assert strategy.spend_blocked(first[-1].ts)
     later = candles_from([100.0] * 39 + [101.0])
     later[-1] = type(later[-1])(later[-1].ts + 60_000, 101, 101, 101, 101)
     signal = strategy.evaluate(later)
     assert signal.side is None and signal.reason == "llm-spend-cap"
     assert len(client.prompts) == 1
+
+
+def test_daily_spend_cap_rolls_over_at_utc_midnight(tmp_path):
+    strategy, client = make_cost_strategy(
+        '{"side": "long", "confidence": 0.9}', tmp_path,
+        llm_daily_spend_cap_usd=0.0001, llm_price_in_usd_per_mtok=1.0,
+        llm_price_out_usd_per_mtok=1.0)
+    day = 86_400_000
+    assert strategy.evaluate(candles_from([100.0] * 40)).side is Side.LONG
+    assert strategy.spend_blocked(0)
+    assert strategy.spend_blocked(day - 1)
+    assert not strategy.spend_blocked(day)
+
+    next_day = candles_from([100.0] * 39 + [101.0])
+    next_day[-1] = type(next_day[-1])(day + 60_000, 101, 101, 101, 101)
+    signal = strategy.evaluate(next_day)
+    assert signal.reason != "llm-spend-cap"
+    assert len(client.prompts) == 2
 
 
 def test_config_rejects_negative_spend_cap():

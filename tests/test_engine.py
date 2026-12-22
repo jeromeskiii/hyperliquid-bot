@@ -555,6 +555,59 @@ def test_restart_reanchors_day_guard_and_loss_streak(tmp_path, monkeypatch):
     assert engine.guard.blocked(engine.state, now) == "daily-loss-limit"
 
 
+@pytest.mark.parametrize("prior_day", ["", "previous-utc-day"])
+def test_restart_anchors_guards_without_a_seeded_day(tmp_path, monkeypatch, prior_day):
+    """Fresh state (day == "") or a restart across UTC midnight must still anchor."""
+    from hlbot.broker import LiveBroker
+
+    class Ex:
+        def __init__(self, *a, **k): pass
+        def update_leverage(self, *a, **k): pass
+
+    now = 1_800_000_000_000
+    midnight = now - now % 86_400_000
+
+    class Info(FakeInfo):
+        def user_state(self, address):
+            return {"assetPositions": [], "marginSummary": {"accountValue": "100"}}
+
+        def portfolio(self, address):
+            return [["day", {"accountValueHistory": [[midnight - 3_600_000, "125.0"],
+                                                     [now, "100.0"]],
+                             "pnlHistory": [[midnight - 3_600_000, "0.0"], [now, "-25.0"]]}]]
+
+        def user_fills(self, address):
+            return [{"time": now - 60_000, "dir": "Close Long", "closedPnl": "-3.0"},
+                    {"time": now - 120_000, "dir": "Close Long", "closedPnl": "-2.0"},
+                    {"time": now - 180_000, "dir": "Close Long", "closedPnl": "-1.0"}]
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", Ex)
+    c = cfg()
+    info = Info(now - INTERVAL_MS["15m"])
+    broker = LiveBroker(c, info, object(), "0xabc", 2)
+    engine = Engine(c, info, broker, StateStore(tmp_path / "state.json"),
+                    FakeStrategy(), Guard(c), tmp_path, lambda message: None)
+    engine.state.day = prior_day  # deliberately not today
+    engine.state.equity = 100.0
+    engine.state.day_start_equity = 100.0
+
+    engine.reconcile_start(now)
+
+    assert engine.state.day == utc_day(now)
+    assert engine.state.day_start_equity == pytest.approx(125.0)
+    assert engine.state.cooldown_until == pytest.approx((now - 60_000) + 60 * 60_000)
+    assert engine.guard.blocked(engine.state, now) == "daily-loss-limit"
+
+
+def test_post_fill_short_take_profit_never_goes_non_positive(tmp_path):
+    now = 1_800_000_000_000
+    # distance (1 ATR * stop_atr) * take_profit_r far exceeds the ~100 fill price.
+    engine, _, _ = build(tmp_path, now, Side.SHORT, take_profit_r=500.0)
+    assert engine.step(now) == "open:short"
+    pos = engine.state.position
+    assert pos is not None and pos.take_profit is None
+
+
 def test_restart_keeps_a_spent_cooldown_spent(tmp_path, monkeypatch):
     from hlbot.broker import LiveBroker
 

@@ -429,7 +429,7 @@ def _run(cfg: Config, args, data_dir: Path, store: StateStore) -> int:
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
-    if broker is None:
+    if isinstance(broker, PaperBroker):
         log(f"equity={state.equity:.2f} position={state.position}")
     else:
         # Live: state may be the config default until reconcile_start pulls
@@ -440,7 +440,6 @@ def _run(cfg: Config, args, data_dir: Path, store: StateStore) -> int:
     finally:
         store.save(engine.state)
         info.close()
-        store.unlock()
     log("done")
     return 0
 

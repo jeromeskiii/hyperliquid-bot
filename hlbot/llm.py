@@ -273,10 +273,17 @@ class LlmStrategy:
         return max(32, self.cfg.atr_period + 1, self.cfg.ema_slow,
                    self.cfg.paper_swing_lookback + 1, htf)
 
-    def spend_blocked(self) -> bool:
-        """True when today's estimated LLM spend has hit the configured cap."""
+    def spend_blocked(self, now_ms: int | None = None) -> bool:
+        """True when today's (UTC) estimated LLM spend has hit the configured cap.
+
+        Spend booked on an earlier UTC day does not count: a blocked strategy
+        makes no call, so ``_log_call`` could never roll the day itself.
+        """
         cap = self.cfg.llm_daily_spend_cap_usd
-        return cap > 0 and self.cost["day_est_usd"] >= cap
+        if cap <= 0:
+            return False
+        day = utc_day(int(time.time() * 1000) if now_ms is None else int(now_ms))
+        return self.cost["day"] == day and self.cost["day_est_usd"] >= cap
 
     def _user_prompt(self, candles: Sequence[Candle]) -> str:
         summary, _ = market_summary(candles, self.cfg.atr_period,
@@ -385,7 +392,7 @@ class LlmStrategy:
 
         _, current_atr = market_summary(candles, self.cfg.atr_period,
                                         self.cfg.ema_fast, self.cfg.ema_slow)
-        if self.spend_blocked():
+        if self.spend_blocked(latest.ts):
             signal = Signal(None, "llm-spend-cap", current_atr)
             self._cache[key] = signal
             self._record(latest.ts, signal)
