@@ -606,10 +606,10 @@ acceptance criteria. On branch `feat/analyzer-hyperliquid` (2026-12-17):
     via `LlmStrategy.record_spend()` so bias calls share
     `llm_daily_spend_cap_usd` while keeping `bias_log.jsonl` separate from
     `llm_log.jsonl` and `llm_calls`.
-  - *Remaining risk — Remote CI on unpushed commits & live exchange execution
-    (medium, non-blocking):* Remote GitHub Actions CI passed on `f2754df` for
-    Python `3.11` and `3.13` (run `51096326725`), and `compileall` passed locally
-    on Python `3.11`, `3.13`, and `3.14.4`. Local commits after `f2754df` have
-    not been pushed to CI, and live exchange fills were not run in this offline
-    pass. Follow-up: run CI after pushing and complete funded testnet
-    validation (`GAP-007` / `OPS-8`) before live mainnet trading.
+  - *Remaining risk — Live exchange execution (medium, non-blocking):* Remote
+    GitHub Actions CI passed on `f2754df` (run `51096326725`) and on the two
+    follow-up fixes through `7ba25a4` (PR #30, run `51103651097`) for Python
+    `3.11` and `3.13`; `compileall` passed locally on Python `3.11`, `3.13`,
+    and `3.14.4`. Live exchange fills were not run in this offline pass.
+    Follow-up: complete funded testnet validation (`GAP-007` / `OPS-8`) before
+    live mainnet trading.
