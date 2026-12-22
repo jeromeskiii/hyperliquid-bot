@@ -1,0 +1,119 @@
+{
+  "config_path": "config.example.toml",
+  "config_sha256": "b4580dbcb36466f54132b4fc43c4711b1a92348e36ff7275bf8be305f122d801",
+  "end_ts": "2026-12-22T00:00:00Z",
+  "end_ms": 1797897600000,
+  "search_windows": [
+    {
+      "window": 1,
+      "start": "2024-10-21T00:00:00Z",
+      "end": "2025-04-07T00:00:00Z"
+    },
+    {
+      "window": 2,
+      "start": "2025-04-07T00:00:00Z",
+      "end": "2025-09-22T00:00:00Z"
+    },
+    {
+      "window": 3,
+      "start": "2025-09-22T00:00:00Z",
+      "end": "2026-03-09T00:00:00Z"
+    },
+    {
+      "window": 4,
+      "start": "2026-03-09T00:00:00Z",
+      "end": "2026-08-24T00:00:00Z"
+    }
+  ],
+  "holdout_windows": [
+    {
+      "window": 1,
+      "start": "2026-08-24T00:00:00Z",
+      "end": "2026-12-22T00:00:00Z"
+    }
+  ],
+  "coins": [
+    "SOL",
+    "BTC",
+    "ETH",
+    "ARB",
+    "DOGE"
+  ],
+  "candles": {
+    "SOL": {
+      "count": 4955,
+      "first": "2024-09-17T08:00:00Z",
+      "last": "2026-12-22T00:00:00Z"
+    },
+    "BTC": {
+      "count": 4955,
+      "first": "2024-09-17T08:00:00Z",
+      "last": "2026-12-22T00:00:00Z"
+    },
+    "ETH": {
+      "count": 4955,
+      "first": "2024-09-17T08:00:00Z",
+      "last": "2026-12-22T00:00:00Z"
+    },
+    "ARB": {
+      "count": 4955,
+      "first": "2024-09-17T08:00:00Z",
+      "last": "2026-12-22T00:00:00Z"
+    },
+    "DOGE": {
+      "count": 4955,
+      "first": "2024-09-17T08:00:00Z",
+      "last": "2026-12-22T00:00:00Z"
+    }
+  },
+  "interval": "4h",
+  "ema": {
+    "fast": 12,
+    "slow": 48,
+    "trend": 200,
+    "trend_filter": true
+  },
+  "grid": {
+    "adx_mins": [
+      0.0,
+      15.0,
+      25.0
+    ],
+    "breakout_bars": [
+      0,
+      10,
+      20,
+      40
+    ],
+    "stop_atrs": [
+      1.5,
+      2.0,
+      3.0
+    ],
+    "tp_rs": [
+      1.0,
+      2.0,
+      3.0
+    ],
+    "trailing_atrs": [
+      0.0
+    ]
+  },
+  "trial_count": 108,
+  "costs": {
+    "funding_bps_hour": 0.125,
+    "slippage_bps": 5.0,
+    "taker_fee_bps": 4.5,
+    "maker_fee_bps": 1.5
+  },
+  "gate": {
+    "min_trades_per_coin": 40,
+    "min_pos_windows": 3,
+    "min_pos_coins": 2,
+    "min_pf": 1.2
+  },
+  "equity_usd": 10000.0,
+  "risk_per_trade_pct": 0.5,
+  "elapsed_seconds": 6.11,
+  "holdout_evaluated": false
+}
