@@ -198,14 +198,22 @@ class Engine:
         if desk is None:
             return
         spend = getattr(self.strategy, "spend_blocked", None)
-        if callable(spend) and spend(now_ms if spend_ts is None else spend_ts):
+        day_ts = now_ms if spend_ts is None else spend_ts
+        if callable(spend) and spend(day_ts):
             return
+        prior_usd = getattr(desk, "est_usd", None)
         try:
             desk.refresh(now_ms)
         except LlmUnavailable:
             raise
         except Exception as error:  # noqa: BLE001 - advisory read must not stop trading
             self.log(f"warn: bias desk error: {error}")
+        finally:
+            after_usd = getattr(desk, "est_usd", None)
+            record = getattr(self.strategy, "record_spend", None)
+            if (callable(record) and isinstance(prior_usd, (int, float))
+                    and isinstance(after_usd, (int, float)) and after_usd > prior_usd):
+                record(day_ts, float(after_usd - prior_usd))
 
     def _daily_cap_reached(self, now_ms: int) -> bool:
         """Read-only twin of the reservation check; uncertain state defers to it."""

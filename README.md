@@ -574,9 +574,11 @@ acceptance criteria. On branch `feat/analyzer-hyperliquid` (2026-12-17):
   rollback drill, and loading `com.hlbot` / heartbeat launchd jobs remain
   unperformed. Live trading stays halted (`data/live3/KILL`) and flat until
   completed.
-- **Binance.US `get_json` 429 exhaustion (`GAP-003`, low, deferred):**
-  `hlbot/analyzer.py:get_json` raises `TypeError` after exhausting 429/5xx
-  retries on klines (caught and logged by `fetch_btc_daily_rv`).
+- **Binance.US `get_json` 429/5xx exhaustion (`GAP-003`, closed):**
+  `hlbot/analyzer.py:get_json` now tracks `last_status` and raises
+  `RuntimeError` after exhausting 429/5xx retries (matching `hl_info`), instead
+  of raising `TypeError` on `raise last`. Covered by
+  `test_get_json_raises_runtime_error_after_retry_exhaustion`.
 - **Analyzer auxiliary partial degradation (residual):** If funding, account, or
   candle fetches fail after retries while fills succeed, the analyzer logs the
   error, skips poisoning those caches, and renders a best-effort report. Mocked
@@ -588,27 +590,26 @@ acceptance criteria. On branch `feat/analyzer-hyperliquid` (2026-12-17):
   the loop neither bills nor acts on a model call while a position is held),
   and the recommended confidence floor is disabled in favour of deterministic
   gates. Replay cache hits now require the same coin, interval, model and prompt
-  (`M1`); unkeyed legacy rows are ignored. Paper trailing-stop ATR window length
-  versus the backtester (`M2`) is deferred.
+  (`M1`); unkeyed legacy rows are ignored. Paper trailing-stop ATR continuity
+  versus the backtester (`M2`) was closed in `774d6cb` (`trail_atr.json`).
 - **Runtime certifi path (`GAP-008`, closed for supervised runs):** Moving a
   checkout under a running process invalidates the cached `certifi` CA path
   until the interpreter restarts. That is now `LlmUnavailable` -> non-zero
   exit -> launchd `KeepAlive` restarts the process.
 - **2026-12-22 review fixes & remaining limits:**
   - *Closed:* `Engine` spend-cap pre-checks (`_llm_skip_reason`, `_refresh_bias`,
-    and `reverse_exit`) now pass candle-open `latest.ts` to match
+    and `reverse_exit`) pass candle-open `latest.ts` to match
     `LlmStrategy.evaluate()` / `_log_call()` across UTC midnight.
-    `tools/sweep.py:run_cached` now clamps post-fill `take_profit <= 0` to
-    `None`, matching `hlbot/engine.py`, `hlbot/backtest.py`, and
-    `hlbot/risk.py`.
-  - *Remaining risk — Live exchange & remote CI unverified (medium/non-blocking):*
-    All checks run offline against mocked exchanges on Python `3.14.4`; live
-    exchange fills and GitHub Actions (`3.11`, `3.13`) were not executed in this
-    pass. Not fixed here because there is no authorized live/CI run in scope.
-    Follow-up: confirm the `ci` workflow passes on `3.11`/`3.13` and validate
-    testnet start/stop-out before live mainnet trading.
-  - *Remaining risk — Bias refresh cost not counted in `LlmStrategy.cost` (low,
-    pre-existing):* `BiasDesk._account()` logs to `bias_log.jsonl`, outside
-    `LlmStrategy.cost["day_est_usd"]`. Left unchanged as out of scope for the
-    midnight day-key fix. Follow-up: decide whether bias spend should share
-    `llm_daily_spend_cap_usd` or stay tracked separately.
+    `tools/sweep.py:run_cached` clamps post-fill `take_profit <= 0` to `None`,
+    matching `hlbot/engine.py`, `hlbot/backtest.py`, and `hlbot/risk.py`.
+    `BiasDesk` refresh spend is now added to `LlmStrategy.cost["day_est_usd"]`
+    via `LlmStrategy.record_spend()` so bias calls share
+    `llm_daily_spend_cap_usd` while keeping `bias_log.jsonl` separate from
+    `llm_log.jsonl` and `llm_calls`.
+  - *Remaining risk — Remote CI on unpushed commits & live exchange execution
+    (medium, non-blocking):* Remote GitHub Actions CI passed on `f2754df` for
+    Python `3.11` and `3.13` (run `51096326725`), and `compileall` passed locally
+    on Python `3.11`, `3.13`, and `3.14.4`. Local commits after `f2754df` have
+    not been pushed to CI, and live exchange fills were not run in this offline
+    pass. Follow-up: run CI after pushing and complete funded testnet
+    validation (`GAP-007` / `OPS-8`) before live mainnet trading.
