@@ -24,6 +24,8 @@ treat 24/7 unattended uptime (always-on host or lid/power policy) as a separate 
 - **Project / environment** — `hlbot` `main` `260bb0c`; live mainnet SOL 15m (`data/live3`).
 - **Release / build** — checkout `260bb0c`; no deploy or restart correlates with the alert.
 - **Observed at** — 2026-12-22T12:00:12Z (checks to 12:01Z UTC).
+- **Follow-up correlation** — 2026-12-22T14:31Z (read-only `pmset`/log correlation and host
+  power inputs; no system changes).
 - **Current state** — alert delivered 2026-12-22T04:12:21Z; loop fresh (`status.json` updated
   12:00:23Z), heartbeat green.
 
@@ -58,14 +60,32 @@ treat 24/7 unattended uptime (always-on host or lid/power policy) as a separate 
   not crash. Likely: the later maintenance sleeps produced only one alert because heartbeat runs
   saw freshly rewritten status; that ordering was not timestamped per run.
 - **Counterevidence** — No Sentry issue exists; this is the only non-routine alert in the retained
-  topic window. ntfy retention starts at 02:36:11Z, so three earlier `heartbeat.log` STALE entries
-  (lines 307, 343, 416) have no retained alert record and no reconstructed timestamps. Earlier log
-  errors (Dec 16 certifi path; Dec 19–20 `equity-error`) lie outside this alert window.
+  topic window. The three earlier `heartbeat.log` STALE entries (lines 307, 343, 416) have no
+  retained alert-topic record (ntfy retention starts at 02:36:11Z); they are correlated below from
+  `pmset` and `hlbot.out.log`. Earlier log errors (Dec 16 certifi path; Dec 19–20 `equity-error`)
+  lie outside this alert window.
 - **Next check** — On a future loop-silent alert (especially with `position` non-null), compare the
   alert timestamp with `pmset` sleep entries and `status.json` mtime. No check is needed for this
   event.
 - **Resolution criterion** — `status.json` age under 60 s on heartbeat checks for 7 consecutive
   days, with zero loop-silent alerts while a position is open.
+
+## Earlier heartbeat STALE entries — correlated (2026-12-22T14:31Z)
+
+`heartbeat.log` contains four `STALE` lines in total (307, 343, 416, 641). All four now match an
+external timing signal; none requires an unexplained loop hang:
+
+| `heartbeat.log` line | Reported age | Matched event | Timing evidence |
+|---|---|---|---|
+| 307 | 18.0 min | Host sleep (`Sleep Service Back to Sleep`, 1078 s) | `pmset`: sleep 2026-12-20T14:51:17Z → DarkWake 15:09:15Z; 1078 s = 17.97 min rounds to 18.0; no stop/restart in `hlbot.out.log` then |
+| 343 | 14.1 min | Host sleep (`Maintenance Sleep`, 840 s) | `pmset`: sleep 2026-12-21T02:48:23Z → Wake 03:02:23Z; 840 s (14.0 min) plus a few seconds since the last status write = 14.1 |
+| 416 | 1.1 min | Live-bot restart gap (not sleep) | `hlbot.out.log`: 2026-12-21T09:21:15Z `stopping` → 09:21:20Z `done` → 09:22:24Z `pre-reconcile` (64 s without status writes; the only >60 s gap in the log); no short sleep in `pmset` in that window |
+| 641 | 7.0 min | Host clamshell sleep (420 s) | `pmset`: sleep 2026-12-22T04:05:20Z → DarkWake 04:12:20Z; matches the 04:12:21Z alert above |
+
+The earlier three entries are therefore accounted for: two host sleeps and one 64 s restart gap that
+crossed the 60 s heartbeat limit. None indicates a missed alert or an unexplained hang while the
+machine was awake. `pmset -g log` coverage on this host begins 2026-12-19T20:24:45Z, before the
+first STALE line's matched sleep.
 
 ## Verification
 
@@ -78,6 +98,7 @@ treat 24/7 unattended uptime (always-on host or lid/power policy) as a separate 
 | `launchctl list \| grep com.hlbot` | local | PASS | `com.hlbot` running, heartbeat loaded, paper jobs running |
 | `hlbot.out.log` scan | 2026-12-21–22 | PASS | no stop/restart/halt around 04:12Z; last `equity-error` 2026-12-20T19:18Z |
 | `.venv/bin/python -c "import certifi, os; ..."` | local | PASS | certifi path resolves under current checkout |
+| `pmset -g log` duration match | 2026-12-20–22 | PASS | unique matches: 1078 s → 18.0 min, 840 s → 14.1 min, 420 s → 7.0 min; restart gap 64 s → 1.1 min with no short sleep in that window |
 | Sentry API/UI inspection | N/A | SKIP | no Sentry integration, target or credentials; Sentry not inspected |
 | Test suite | N/A | SKIP | doc-only record; no code change (CI runs on this PR) |
 
@@ -93,11 +114,23 @@ treat 24/7 unattended uptime (always-on host or lid/power policy) as a separate 
 - **Unresolved items** —
   - No Sentry organization/project/issue/alert link or export was supplied; Sentry status,
     priority, ownership and native event counts are unknown, and the intended target may differ.
-  - The alert topic retains only 02:36:11Z–12:00:09Z; the three earlier heartbeat STALE entries
-    cannot be correlated from retained alert history.
-  - Whether 24/7 unattended live uptime is required is an operator decision; macOS clamshell
-    sleep will pause the local loop again, and the paper wrappers' `caffeinate` did not prevent
-    the clamshell sleeps observed here.
+  - Whether 24/7 unattended live uptime is required is an operator decision; the decision inputs
+    below record the current host power and sleep configuration.
+
+## Uptime decision inputs (2026-12-22T14:31Z)
+
+Read-only; no power, process or configuration settings were changed:
+
+- Host: `Mac16,8` laptop. `pmset -g batt`: on Battery Power, 3%, discharging, about 0:10 remaining.
+- `pmset -g custom`: idle `sleep 1` min on both Battery and AC; `displaysleep` 2 min (battery) and
+  10 min (AC).
+- Active assertions at observation included `caffeinate` holding `PreventUserIdleSystemSleep` and
+  `PreventSystemSleep`; clamshell sleep still occurred with the lid closed.
+- Consequence: this host cannot be relied on for 24/7 live operation as configured — the loop
+  pauses on lid close or host sleep and stops if the battery is exhausted.
+- Options (not applied): keep the host on AC with the lid open for live windows, or move the live
+  runner to an always-on host. If a position is open during a pause, the exchange-side stop remains,
+  but loop-managed exits and signals wait until the loop resumes.
 
 ## Reproduce
 
