@@ -285,6 +285,22 @@ class LlmStrategy:
         day = utc_day(int(time.time() * 1000) if now_ms is None else int(now_ms))
         return self.cost["day"] == day and self.cost["day_est_usd"] >= cap
 
+    def record_spend(self, ts_ms: int, est_usd: float) -> None:
+        """Add auxiliary (e.g. bias desk) spend to today's UTC cap bucket.
+
+        Leaves ``calls``, token counts, ``est_usd``, and ``llm_log.jsonl``
+        untouched so trade review joins and entry-call metrics stay clean.
+        """
+        if est_usd <= 0:
+            return
+        day = utc_day(int(ts_ms))
+        if self.cost["day"] and day < self.cost["day"]:
+            return
+        if self.cost["day"] != day:
+            self.cost["day"] = day
+            self.cost["day_est_usd"] = 0.0
+        self.cost["day_est_usd"] += est_usd
+
     def _user_prompt(self, candles: Sequence[Candle]) -> str:
         summary, _ = market_summary(candles, self.cfg.atr_period,
                                     self.cfg.ema_fast, self.cfg.ema_slow)

@@ -101,10 +101,12 @@ def hl_info(session, body: dict, timeout: int = 40, retries: int = 7):
 
 def get_json(session, url, params=None, timeout=30, retries=4):
     last = None
+    last_status = None
     for attempt in range(retries):
         try:
             r = session.get(url, params=params, timeout=timeout)
             if r.status_code == 429 or r.status_code >= 500:
+                last_status = r.status_code
                 time.sleep(1.2 * (attempt + 1))
                 continue
             r.raise_for_status()
@@ -114,7 +116,9 @@ def get_json(session, url, params=None, timeout=30, retries=4):
             if attempt == retries - 1:
                 raise
             time.sleep(1.0 * (attempt + 1))
-    raise last  # pragma: no cover
+    if last:
+        raise last
+    raise RuntimeError(f"GET {url} failed after {retries} retries (HTTP {last_status})")
 
 
 def load_json_cache(path: Path) -> dict:

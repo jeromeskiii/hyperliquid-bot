@@ -95,6 +95,17 @@ def test_ci_workflow_installs_analyzer_extra():
     assert ".[dev,analyzer]" in text
 
 
+@pytest.mark.parametrize("status_code", [429, 503])
+def test_get_json_raises_runtime_error_after_retry_exhaustion(monkeypatch, status_code):
+    """GAP-003: exhausted 429/5xx retries must raise RuntimeError, not TypeError."""
+    _, analyzer = _import_analyzer()
+    monkeypatch.setattr(analyzer.time, "sleep", lambda _: None)
+    session = _FakeSession(get_fn=lambda url, params: _FakeResp(status_code))
+    with pytest.raises(RuntimeError, match=rf"failed after 4 retries \(HTTP {status_code}\)"):
+        analyzer.get_json(session, "https://example.test/klines", retries=4)
+    assert len(session.get_calls) == 4
+
+
 def test_episode_reconstruction_closed_long():
     pd, analyzer = _import_analyzer()
 

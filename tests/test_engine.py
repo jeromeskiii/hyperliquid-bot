@@ -1006,3 +1006,57 @@ def test_midnight_straddling_candle_uses_candle_day_for_spend_cap(tmp_path):
     assert engine_rev.step(now_ms) == "hold"
     assert strat_rev.calls == 0
     assert strat_rev.seen_spend_ts == [candle_ts]
+
+
+def test_bias_refresh_spend_counts_toward_daily_spend_cap(tmp_path):
+    """BiasDesk spend must feed the daily spend cap without inflating llm_calls."""
+    from hlbot.llm import LlmStrategy
+
+    class DummyClient:
+        last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+
+        def complete(self, prompt):
+            raise AssertionError("entry model should not be called")
+
+    class BillingDesk:
+        def __init__(self, cost_per_refresh):
+            self.cost_per_refresh = cost_per_refresh
+            self.calls = 0
+            self.est_usd = 0.0
+
+        def refresh(self, now_ms):
+            self.calls += 1
+            self.est_usd += self.cost_per_refresh
+
+        def current(self, now_ms):
+            return None
+
+    candle_ts = 1_800_000_000_000
+    c = cfg(llm_daily_spend_cap_usd=0.01)
+    store = StateStore(tmp_path / "bias-cap.json")
+    broker = PaperBroker(c, 2, store.load(c.equity_usd))
+    strat = LlmStrategy(c, DummyClient())
+    desk = BillingDesk(0.01)
+    strat.bias_desk = desk
+    engine = Engine(c, FakeInfo(candle_ts), broker, store, strat,
+                    Guard(c), tmp_path, lambda m: None)
+
+    engine._refresh_bias(candle_ts + 5_000, spend_ts=candle_ts)
+    assert desk.calls == 1
+    assert strat.cost["day"] == utc_day(candle_ts)
+    assert strat.cost["day_est_usd"] == pytest.approx(0.01)
+    assert strat.cost["calls"] == 0
+    assert strat.spend_blocked(candle_ts) is True
+
+    # Once capped, a second refresh is skipped.
+    engine._refresh_bias(candle_ts + 10_000, spend_ts=candle_ts)
+    assert desk.calls == 1
+
+    # Older UTC day never clobbers a newer day's spend bucket.
+    next_day_ts = candle_ts + 86_400_000
+    strat.record_spend(next_day_ts, 0.002)
+    assert strat.cost["day"] == utc_day(next_day_ts)
+    assert strat.cost["day_est_usd"] == pytest.approx(0.002)
+    strat.record_spend(candle_ts, 0.5)
+    assert strat.cost["day"] == utc_day(next_day_ts)
+    assert strat.cost["day_est_usd"] == pytest.approx(0.002)
