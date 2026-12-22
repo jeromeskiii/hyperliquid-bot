@@ -198,7 +198,7 @@ class Engine:
         if desk is None:
             return
         spend = getattr(self.strategy, "spend_blocked", None)
-        if callable(spend) and spend():
+        if callable(spend) and spend(now_ms):
             return
         try:
             desk.refresh(now_ms)
@@ -229,7 +229,7 @@ class Engine:
         if regime:
             return f"llm-skipped:{regime}"
         spend = getattr(self.strategy, "spend_blocked", None)
-        if callable(spend) and spend():
+        if callable(spend) and spend(now_ms or None):
             return "llm-skipped:llm-spend-cap"
         return None
 
@@ -293,10 +293,10 @@ class Engine:
         baseline = self.broker.guard_baseline(now_ms)
         if not baseline:
             return
-        day = utc_day(now_ms)
-        if self.state.day != day:
-            # roll_day will re-baseline at the next step; nothing to compare.
-            return
+        # A fresh state (day == "") or a restart across UTC midnight: roll to
+        # today first so the exchange's day-open anchors it, instead of
+        # silently re-baselining to the current (post-loss) equity.
+        self.guard.roll_day(self.state, now_ms)
         if abs(self.state.day_start_equity - baseline["day_open"]) > 0.01:
             self.log(f"day baseline re-anchored {self.state.day_start_equity:.2f} "
                      f"-> {baseline['day_open']:.2f}")
@@ -467,7 +467,7 @@ class Engine:
                 # loop performs itself. Still skip the LLM when the daily
                 # spend cap has already been hit.
                 spend = getattr(self.strategy, "spend_blocked", None)
-                if callable(spend) and spend():
+                if callable(spend) and spend(now_ms):
                     self.write_status("llm-spend-cap", mark)
                     return "hold"
                 signal = self.strategy.evaluate(candles)
@@ -514,6 +514,8 @@ class Engine:
                     pos.take_profit = (None if self.cfg.take_profit_r <= 0 else
                                        fill.price + distance * self.cfg.take_profit_r if signal.side is Side.LONG
                                        else fill.price - distance * self.cfg.take_profit_r)
+                    if pos.take_profit is not None and pos.take_profit <= 0:
+                        pos.take_profit = None  # same invariant as risk.size_position
                     # A shutdown between the fill and here leaves a detached
                     # position: resting triggers for it would outlive it.
                     if isinstance(self.broker, LiveBroker) and self.state.position is pos:

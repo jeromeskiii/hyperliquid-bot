@@ -71,3 +71,10 @@ def test_account_address_validation(tmp_path):
     assert load(write(tmp_path, f"account_address = '{good}'\n")).account_address == good
     with pytest.raises(ConfigError, match="account_address"):
         load(write(tmp_path, "account_address = '0x1234'\n"))
+
+
+def test_packaged_example_config_matches_root_example():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    assert (root / "hlbot" / "config.example.toml").read_text(encoding="utf-8") == \
+        (root / "config.example.toml").read_text(encoding="utf-8")

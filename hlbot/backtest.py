@@ -123,6 +123,8 @@ class Backtester:
                             state.position.take_profit = (
                                 fill.price + distance * self.cfg.take_profit_r if side is Side.LONG
                                 else fill.price - distance * self.cfg.take_profit_r)
+                            if state.position.take_profit <= 0:
+                                state.position.take_profit = None  # same invariant as size_position
                 pending = None
 
             if state.position is not None:

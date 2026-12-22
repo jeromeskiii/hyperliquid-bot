@@ -258,3 +258,13 @@ def test_backtest_metrics_include_entry_fee_and_funding():
     assert result.expectancy == pytest.approx(result.avg_r)
     # Initial risk is stop_atr (2) * atr (10) * size; size is 0.5% of 10k / 20 = 2.5.
     assert result.avg_r == pytest.approx(net_pnl / (20.0 * 2.5), abs=1e-9)
+
+
+def test_short_take_profit_clamps_to_none_when_non_positive():
+    prices = [100.0] * 40
+    candles = [Candle(i * 900_000, p, p + 0.1, p - 0.1, p) for i, p in enumerate(prices)]
+    signals = {candles[33].ts: Signal(Side.SHORT, 'recorded', 10.0)}
+    options = cfg(atr_period=2, take_profit_r=50.0, slippage_bps=0, taker_fee_bps=0)
+    result = Backtester(options, 3, strategy=RecordedStrategy(signals)).run(candles)
+    assert result.trades == 1
+    assert result.ending_equity == pytest.approx(options.equity_usd)  # never a phantom TP fill
