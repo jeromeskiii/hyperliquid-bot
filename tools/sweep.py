@@ -440,6 +440,8 @@ def run_cached(
                             if side is Side.LONG
                             else fill.price - dist * cfg.take_profit_r
                         )
+                        if state.position.take_profit <= 0:
+                            state.position.take_profit = None  # same invariant as size_position
             pending = None
 
         if state.position is not None:

@@ -188,7 +188,7 @@ class Engine:
             # what its own recent decisions did and adjust its next proposal.
             self.strategy.trade_history, _ = pair_trades(self.state.fills)
 
-    def _refresh_bias(self, now_ms: int) -> None:
+    def _refresh_bias(self, now_ms: int, spend_ts: int | None = None) -> None:
         """Refresh the slow bias read just before paying for an entry call.
 
         Context only: a desk failure never blocks or alters a trade. Only
@@ -198,7 +198,7 @@ class Engine:
         if desk is None:
             return
         spend = getattr(self.strategy, "spend_blocked", None)
-        if callable(spend) and spend(now_ms):
+        if callable(spend) and spend(now_ms if spend_ts is None else spend_ts):
             return
         try:
             desk.refresh(now_ms)
@@ -229,7 +229,8 @@ class Engine:
         if regime:
             return f"llm-skipped:{regime}"
         spend = getattr(self.strategy, "spend_blocked", None)
-        if callable(spend) and spend(now_ms or None):
+        spend_ts = candles[-1].ts if candles else (now_ms or None)
+        if callable(spend) and spend(spend_ts):
             return "llm-skipped:llm-spend-cap"
         return None
 
@@ -467,7 +468,7 @@ class Engine:
                 # loop performs itself. Still skip the LLM when the daily
                 # spend cap has already been hit.
                 spend = getattr(self.strategy, "spend_blocked", None)
-                if callable(spend) and spend(now_ms):
+                if callable(spend) and spend(latest.ts):
                     self.write_status("llm-spend-cap", mark)
                     return "hold"
                 signal = self.strategy.evaluate(candles)
@@ -482,7 +483,7 @@ class Engine:
             if skip:
                 self.write_status(blocked or skip.removeprefix("llm-skipped:"), mark)
                 return "flat"
-            self._refresh_bias(now_ms)
+            self._refresh_bias(now_ms, spend_ts=latest.ts)
             signal = self.strategy.evaluate(candles)
             action = self._interpret_action(signal.side)
             if action == "enter" and signal.side and not blocked and self._fresh(latest, now_ms) and self._spread_ok():

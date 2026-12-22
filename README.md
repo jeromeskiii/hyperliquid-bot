@@ -594,3 +594,21 @@ acceptance criteria. On branch `feat/analyzer-hyperliquid` (2026-12-17):
   checkout under a running process invalidates the cached `certifi` CA path
   until the interpreter restarts. That is now `LlmUnavailable` -> non-zero
   exit -> launchd `KeepAlive` restarts the process.
+- **2026-12-22 review fixes & remaining limits:**
+  - *Closed:* `Engine` spend-cap pre-checks (`_llm_skip_reason`, `_refresh_bias`,
+    and `reverse_exit`) now pass candle-open `latest.ts` to match
+    `LlmStrategy.evaluate()` / `_log_call()` across UTC midnight.
+    `tools/sweep.py:run_cached` now clamps post-fill `take_profit <= 0` to
+    `None`, matching `hlbot/engine.py`, `hlbot/backtest.py`, and
+    `hlbot/risk.py`.
+  - *Remaining risk — Live exchange & remote CI unverified (medium/non-blocking):*
+    All checks run offline against mocked exchanges on Python `3.14.4`; live
+    exchange fills and GitHub Actions (`3.11`, `3.13`) were not executed in this
+    pass. Not fixed here because there is no authorized live/CI run in scope.
+    Follow-up: confirm the `ci` workflow passes on `3.11`/`3.13` and validate
+    testnet start/stop-out before live mainnet trading.
+  - *Remaining risk — Bias refresh cost not counted in `LlmStrategy.cost` (low,
+    pre-existing):* `BiasDesk._account()` logs to `bias_log.jsonl`, outside
+    `LlmStrategy.cost["day_est_usd"]`. Left unchanged as out of scope for the
+    midnight day-key fix. Follow-up: decide whether bias spend should share
+    `llm_daily_spend_cap_usd` or stay tracked separately.
