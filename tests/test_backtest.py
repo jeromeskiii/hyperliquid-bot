@@ -237,3 +237,24 @@ def test_injected_strategy_drives_the_backtest():
     # The injected strategy wins: EMA would have traded more.
     ema_trades = Backtester(cfg(), 3).run(candles).trades
     assert result.trades < ema_trades
+
+
+def test_backtest_metrics_include_entry_fee_and_funding():
+    # Entry at 100, held through 2 bars (bars 34 and 35), closed at 100.10.
+    # Gross move is +0.1% while taker fees (0.1% each side) + funding (0.2% over 2h)
+    # make the trade a clear net loss even though close-only fill.pnl would be near 0.
+    candles = [Candle(i * 3_600_000, 100.0, 100.0, 100.0, 100.0) for i in range(36)]
+    candles[35] = Candle(35 * 3_600_000, 100.0, 100.1, 100.0, 100.1)
+    signals = {candles[33].ts: Signal(Side.LONG, "recorded", 10.0)}
+    options = cfg(interval="1h", take_profit_r=0.0, slippage_bps=0.0, taker_fee_bps=10.0)
+    result = Backtester(options, 3, funding_bps_hour=10.0, strategy=RecordedStrategy(signals)).run(candles)
+    assert result.trades == 1
+    net_pnl = result.ending_equity - result.starting_equity
+    assert net_pnl < 0
+    assert result.wins == 0
+    assert result.losses == 1
+    assert result.profit_factor == 0.0
+    assert result.avg_r < 0
+    assert result.expectancy == pytest.approx(result.avg_r)
+    # Initial risk is stop_atr (2) * atr (10) * size; size is 0.5% of 10k / 20 = 2.5.
+    assert result.avg_r == pytest.approx(net_pnl / (20.0 * 2.5), abs=1e-9)

@@ -46,10 +46,10 @@ class BacktestResult:
     equity_curve: list[float]
 
 
-def _r_multiple(fill, stop_distance: float) -> float:
-    if stop_distance <= 0:
+def _r_multiple(net_pnl: float, size: float, stop_distance: float) -> float:
+    if stop_distance <= 0 or size <= 0:
         return 0.0
-    return fill.pnl / (stop_distance * fill.size)
+    return net_pnl / (stop_distance * size)
 
 
 class Backtester:
@@ -78,12 +78,14 @@ class Backtester:
         broker = PaperBroker(self.cfg, self.sz_decimals, state)
         equity_curve = [state.equity]
         r_multiples: list[float] = []
+        trade_pnls: list[float] = []
         max_streak = 0
         start = candles[0].close
         pending: Signal | None = None
         entries_by_day: dict[str, int] = {}
         limit = self.cfg.daily_new_entry_limit
         initial_stop_distance = 0.0
+        open_equity = 0.0
         atr_values = atr(candles, self.cfg.atr_period) if self.trailing_atr else []
 
         # A signal on the close of bar j is executed at the open of bar j+1.
@@ -99,13 +101,17 @@ class Backtester:
                 assert side is not None
                 if state.position is not None and side is not state.position.side:
                     fill = broker.close(candle.ts, candle.open, ExitReason.SIGNAL.value)
-                    r_multiples.append(_r_multiple(fill, initial_stop_distance))
+                    net_pnl = state.equity - open_equity
+                    trade_pnls.append(net_pnl)
+                    r_multiples.append(_r_multiple(net_pnl, fill.size, initial_stop_distance))
+                    # Keep guard close-sign parity with PaperBroker and tools/sweep.py.
                     self.guard.record_close(state, fill.pnl, candle.ts)
                 elif (state.position is None and not blocked and state.equity > 0
                       and not (limit and entries_by_day.get(utc_day(candle.ts), 0) >= limit)):
                     sizing = size_position(self.cfg, state.equity, side, candle.open,
                                            pending.atr, self.sz_decimals)
                     if sizing:
+                        open_equity = state.equity
                         fill = broker.open(side, sizing.size, candle.ts, candle.open)
                         day = utc_day(candle.ts)
                         entries_by_day[day] = entries_by_day.get(day, 0) + 1
@@ -122,7 +128,9 @@ class Backtester:
             if state.position is not None:
                 fill = broker.check_candle(candle, self.funding)
                 if fill:
-                    r_multiples.append(_r_multiple(fill, initial_stop_distance))
+                    net_pnl = state.equity - open_equity
+                    trade_pnls.append(net_pnl)
+                    r_multiples.append(_r_multiple(net_pnl, fill.size, initial_stop_distance))
                     self.guard.record_close(state, fill.pnl, candle.ts)
                     max_streak = max(max_streak, state.consecutive_losses)
                     if state.halted_reason is None and state.equity <= 0:
@@ -168,18 +176,20 @@ class Backtester:
             fill = broker.check_candle(last, self.funding) if self.trailing_atr else None
             if fill is None:
                 fill = broker.close(last.ts, last.close, ExitReason.MANUAL.value)
-            r_multiples.append(_r_multiple(fill, initial_stop_distance))
+            net_pnl = state.equity - open_equity
+            trade_pnls.append(net_pnl)
+            r_multiples.append(_r_multiple(net_pnl, fill.size, initial_stop_distance))
             self.guard.record_close(state, fill.pnl, last.ts)
             max_streak = max(max_streak, state.consecutive_losses)
             equity_curve[-1] = state.equity
 
-        return self._metrics(candles, state, equity_curve, r_multiples, max_streak, start)
+        return self._metrics(candles, state, equity_curve, r_multiples, max_streak, start, trade_pnls)
 
     def _minutes(self) -> float:
         return MINUTES[self.cfg.interval]
 
     def _metrics(self, candles, state: AccountState, curve: list[float], r_multiples: list[float],
-                 max_streak: int, buy_start: float) -> BacktestResult:
+                 max_streak: int, buy_start: float, trade_pnls: list[float] | None = None) -> BacktestResult:
         peak = curve[0]
         max_dd = 0.0
         for value in curve:
@@ -193,8 +203,11 @@ class Backtester:
             sharpe = mean / sd * math.sqrt(periods_per_year) if sd else 0.0
         else:
             sharpe = 0.0
-        gross_win = sum(f.pnl for f in state.fills if f.reason != "entry" and f.pnl > 0)
-        gross_loss = -sum(f.pnl for f in state.fills if f.reason != "entry" and f.pnl < 0)
+        pnls = trade_pnls if trade_pnls is not None else [f.pnl for f in state.fills if f.reason != "entry"]
+        gross_win = sum(p for p in pnls if p > 0)
+        gross_loss = -sum(p for p in pnls if p < 0)
+        wins = sum(1 for p in pnls if p > 0)
+        losses = sum(1 for p in pnls if p < 0)
         trades = state.trades
         ending = state.equity
         return BacktestResult(
@@ -203,8 +216,8 @@ class Backtester:
             total_return_pct=(ending - curve[0]) / curve[0] * 100,
             buy_hold_return_pct=(candles[-1].close - buy_start) / buy_start * 100,
             max_drawdown_pct=max_dd, sharpe=sharpe, trades=trades,
-            wins=state.wins, losses=state.losses,
-            win_rate_pct=(state.wins / trades * 100) if trades else 0.0,
+            wins=wins, losses=losses,
+            win_rate_pct=(wins / trades * 100) if trades else 0.0,
             profit_factor=(gross_win / gross_loss) if gross_loss else (math.inf if gross_win else 0.0),
             expectancy=(sum(r_multiples) / len(r_multiples)) if r_multiples else 0.0,
             avg_r=(sum(r_multiples) / len(r_multiples)) if r_multiples else 0.0,
