@@ -943,3 +943,66 @@ def test_engine_does_not_refresh_bias_when_entries_are_blocked(tmp_path):
     engine.kill_file.write_text("halt\n", encoding="utf-8")
     assert engine.step(now) == "flat"
     assert Desk.refreshed == 0
+
+
+def test_midnight_straddling_candle_uses_candle_day_for_spend_cap(tmp_path):
+    """Spend cap checks must match LlmStrategy's candle-open UTC day at midnight."""
+    class Desk:
+        def __init__(self):
+            self.refreshed = 0
+            self.calls = 0
+
+        def refresh(self, now_ms):
+            self.refreshed += 1
+
+        def current(self, now_ms):
+            return None
+
+    class CappedStrategy(FakeStrategy):
+        def __init__(self, capped_day, desk):
+            super().__init__()
+            self.capped_day = capped_day
+            self.bias_desk = desk
+            self.seen_spend_ts = []
+
+        def spend_blocked(self, ts=None):
+            self.seen_spend_ts.append(ts)
+            return ts is not None and utc_day(ts) == self.capped_day
+
+    base = 1_800_000_000_000
+    midnight = base - base % 86_400_000
+    candle_ts = midnight - INTERVAL_MS["15m"]  # day D 23:45 UTC
+    now_ms = midnight + 5_000                   # day D+1 00:00:05 UTC
+
+    # Flat entry path: neither bias desk nor strategy.evaluate should run.
+    desk = Desk()
+    c = cfg()
+    store = StateStore(tmp_path / "flat-state.json")
+    broker = PaperBroker(c, 2, store.load(c.equity_usd))
+    strat = CappedStrategy(utc_day(candle_ts), desk)
+    engine = Engine(c, FakeInfo(candle_ts), broker, store, strat,
+                    Guard(c), tmp_path, lambda m: None)
+    assert engine.step(now_ms) == "flat"
+    assert desk.refreshed == 0
+    assert strat.calls == 0
+    assert strat.seen_spend_ts == [candle_ts]
+    # Direct _refresh_bias check confirms spend_ts overrides wall-clock now_ms.
+    engine._refresh_bias(now_ms, spend_ts=candle_ts)
+    assert desk.refreshed == 0
+    assert strat.seen_spend_ts == [candle_ts, candle_ts]
+
+    # reverse_exit path: held position also skips evaluate using candle_ts.
+    desk_rev = Desk()
+    c_rev = cfg(reverse_exit=True)
+    store_rev = StateStore(tmp_path / "rev-state.json")
+    state_rev = store_rev.load(c_rev.equity_usd)
+    broker_rev = PaperBroker(c_rev, 2, state_rev)
+    broker_rev.open(Side.LONG, 1.0, candle_ts - INTERVAL_MS["15m"], 100.0)
+    state_rev.position.stop = 50.0
+    store_rev.save(state_rev)
+    strat_rev = CappedStrategy(utc_day(candle_ts), desk_rev)
+    engine_rev = Engine(c_rev, FakeInfo(candle_ts), broker_rev, store_rev, strat_rev,
+                        Guard(c_rev), tmp_path, lambda m: None)
+    assert engine_rev.step(now_ms) == "hold"
+    assert strat_rev.calls == 0
+    assert strat_rev.seen_spend_ts == [candle_ts]

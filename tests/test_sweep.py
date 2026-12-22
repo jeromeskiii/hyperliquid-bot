@@ -143,3 +143,44 @@ def test_pool_results_respects_sample_and_window_gates():
     assert by_id[t_gated.trial_id]["trades"] == 0
     assert by_id[t_gated.trial_id]["qualified"] is False
     assert any(r["coin"] == "SOL" and r["coin_qualifies"] for r in by_coin)
+
+
+def test_run_cached_clamps_non_positive_short_take_profit(monkeypatch):
+    """High take_profit_r on a short must clamp TP to None, matching Backtester."""
+    seen_tps: list[float | None] = []
+    orig_check = sweep.PaperBroker.check_candle
+
+    def spy_check(self, candle, funding_per_bar=None):
+        if self.state.position is not None and self.state.position.side.value == "short":
+            seen_tps.append(self.state.position.take_profit)
+        return orig_check(self, candle, funding_per_bar)
+
+    monkeypatch.setattr(sweep.PaperBroker, "check_candle", spy_check)
+
+    prices = [100.0] * 30 + [102.0, 104.0, 106.0, 103.0, 99.0] + [99.0] * 10
+    candles = [Candle(i * 3_600_000, p, p + 0.5, p - 0.5, p, 100.0)
+               for i, p in enumerate(prices)]
+    cfg = base_cfg(
+        ema_fast=2,
+        ema_slow=4,
+        trend_ema=5,
+        require_trend_filter=False,
+        allow_short=True,
+        atr_period=2,
+        stop_atr=2.0,
+        take_profit_r=500.0,
+        slippage_bps=0.0,
+        taker_fee_bps=0.0,
+        paper_adx_min=0.0,
+        paper_breakout_bars=0,
+    )
+    bt_res = Backtester(cfg, sz_decimals=2, funding_bps_hour=0.0).run(candles)
+    seen_tps.clear()
+    cache = sweep.build_cache(candles, cfg, {0}, need_adx=False)
+    fast_res = sweep.run_cached(cfg, cache, sz_decimals=2, funding_bps_hour=0.0)
+
+    assert fast_res.n_trades >= 1
+    assert any(t.side == "short" for t in fast_res.trades)
+    assert seen_tps and all(tp is None for tp in seen_tps)
+    assert all(t.exit_reason != "take-profit" for t in fast_res.trades)
+    assert fast_res.ending_equity == pytest.approx(bt_res.ending_equity, abs=1e-9)
